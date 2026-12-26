@@ -682,7 +682,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderListi
         }}
       >
         <div className="flex flex-wrap gap-1.5">
-          <Badge variant="secondary">{provider.id === "ssh" ? "Stops T3 and OpenCode: the machine stays on" : provider.features.keepsDisk ? sleepModes[provider.features.sleep] : "Saves files, new sandbox on wake"}</Badge>
+          <Badge variant="secondary">{provider.id === "ssh" ? "Stops T3 and OpenCode: the machine stays on" : provider.features.keepsDisk || provider.features.keepsMemory ? sleepModes[provider.features.sleep] : "Saves files, new sandbox on wake"}</Badge>
         </div>
         {featured && !provider.added && (
           <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">

@@ -133,3 +133,39 @@ onLinux("sudo works where the VM's user is root and the image has none", async (
   await runInitScript(box, { repo, script: "sudo -n -E TOOL=apt sh -c 'echo $TOOL' > ~/out\nsudo -u postgres -- echo hi >> ~/out\nsudo -u root echo same >> ~/out\nsh -c 'sudo echo nested' >> ~/out" });
   expect(readFileSync(home("out"), "utf8")).toBe("apt\nas postgres\nhi\nsame\nnested\n");
 });
+
+onLinux("on Quiet Robot the script stays part of a command that runs, which its sudo needs", async () => {
+  const commands: string[] = [];
+  const robot = {
+    provider: "quietrobot",
+    run: (command: string, options: { stdin?: string; signal?: AbortSignal } = {}) => {
+      commands.push(options.stdin ?? "");
+      // Each command has a session of its own there.
+      return box.run(`setsid -w ${command}`, options as never);
+    },
+  } as unknown as Box;
+  env.QR_SUDO_TOKEN = "for-sudo";
+  await runInitScript(robot, { repo, script: "echo $QR_SUDO_TOKEN > ~/out" });
+  expect(readFileSync(home("out"), "utf8")).toBe("for-sudo\n");
+  expect(commands.join("\n")).not.toContain("setsid");
+  await expect(runInitScript(robot, { repo, script: "echo broken >&2\nfalse" })).rejects.toThrow("The setup script failed (exit 1): broken");
+
+  // Cancelling it ends the command, and what the script started with it.
+  const controller = new AbortController();
+  const up = async () => {
+    for (let i = 0; i < 100 && !existsSync(home("up")); i++) await Bun.sleep(20);
+  };
+  await expect(runInitScript(robot, { repo, script: "touch ~/up\nsleep 300" }, () => void up().then(() => controller.abort()), controller.signal)).rejects.toThrow("aborted");
+  const left = () => Bun.spawnSync(["pgrep", "-f", `${dir}/.vmbridge/init`]).stdout.toString();
+  for (let i = 0; i < 50 && left(); i++) await Bun.sleep(20);
+  expect(left()).toBe("");
+});
+
+onLinux("on Quiet Robot a command that is refused fails the script at once", async () => {
+  const robot = {
+    provider: "quietrobot",
+    run: (command: string, options: { stdin?: string; signal?: AbortSignal } = {}) =>
+      options.stdin?.includes("exec bash") ? Promise.reject(new Error("held for approval")) : box.run(command, { ...options, stdin: options.stdin?.replace("seq 250", "seq 1") } as never),
+  } as unknown as Box;
+  await expect(runInitScript(robot, { repo, script: "true" })).rejects.toThrow("held for approval");
+});

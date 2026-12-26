@@ -31,6 +31,8 @@ export const initLimitMs = 30 * 60_000;
 const pollSeconds = 50;
 /** Looks that may fail in a row, as when the provider drops a request, before the run counts as failed. */
 const pollTries = 3;
+/** Providers whose `sudo` works only while the command that calls it runs, in its session. The script's command stays open there. */
+const heldProviders = new Set(["quietrobot"]);
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
@@ -45,7 +47,7 @@ export class InitScriptFailed extends Error {}
  * installs at once fail on each other's lock. It is not given the VM's sign-ins or variables, so it does the same on a
  * VM as in a snapshot, which holds none. Where the VM's user is root and has no `sudo`, a stand-in runs the command, as
  * the user it names if any, so one script works on every provider. `bash -e` stops at the first command that fails, as
- * GitHub Actions does.
+ * GitHub Actions does. Quiet Robot's `sudo` needs the token its command was given.
  */
 const runner = `#!/bin/bash
 dir="$1"
@@ -68,6 +70,7 @@ cd "$HOME"
 # VM Bridge's own files are private. What the script installs, such as with sudo, is for every user.
 umask 022
 env -i HOME="$HOME" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/bash LANG=C.UTF-8 TERM=dumb CI=1 DEBIAN_FRONTEND=noninteractive PATH="$path" \\
+  \${QR_SUDO_TOKEN:+QR_SUDO_TOKEN="$QR_SUDO_TOKEN"} \\
   bash -e "$dir/script" 9>&-
 code=$?
 if [ "$code" = 0 ]; then printf %s "$hash" > "$dir/done"; fi
@@ -90,6 +93,8 @@ export async function runInitScript(
 ) {
   const dir = `${root}/init/${sha256(init.repo).slice(0, 16)}`;
   const hash = initHash(init);
+  const run = `bash ${dir}/run ${dir} ${hash} > ${dir}/log 2>&1 < /dev/null`;
+  const held = heldProviders.has(box.provider);
   const begin = [
     `if [ "$(cat ${dir}/done 2>/dev/null)" = ${hash} ]; then echo done; return 0; fi`,
     "umask 077",
@@ -97,7 +102,7 @@ export async function runInitScript(
     put,
     writes({ [`${dir}/script`]: init.script, [`${dir}/run`]: runner }),
     // The ID of its session too. On record before anyone hears it started, so it can always be stopped.
-    `setsid nohup bash ${dir}/run ${dir} ${hash} > ${dir}/log 2>&1 < /dev/null & echo $! > ${dir}/pid`,
+    ...(held ? [] : [`setsid nohup ${run} & echo $! > ${dir}/pid`]),
     "echo started",
   ];
   // Itself first, as it may not lead its session yet, then its whole session, so nothing it started goes on.
@@ -105,16 +110,24 @@ export async function runInitScript(
   const look = [
     `for _ in $(seq ${pollSeconds * 5}); do [ ! -f ${dir}/exit ] || break; sleep 0.2; done`,
     // Asked before reading the exit code, as a runner that is gone has written it by then. Without one, the VM restarted,
-    // or ran out of memory and lost the runner too.
-    `state=running; if [ -f ${dir}/pid ] && ! kill -0 "$(cat ${dir}/pid)" 2>/dev/null; then state=lost; fi`,
+    // or ran out of memory and lost the runner too. A held one puts its ID on record itself.
+    `state=running; if [ ! -f ${dir}/pid ]; then state=waiting; elif ! kill -0 "$(cat ${dir}/pid)" 2>/dev/null; then state=lost; fi`,
     `if [ -f ${dir}/exit ]; then echo "exit $(cat ${dir}/exit)"; else echo $state; fi`,
   ].join("\n");
   let answer = "running";
+  const over = new AbortController();
+  let refused: unknown;
   try {
     if ((await runProgram(box, begin.join("\n"), `Starting the ${what}`, 120_000, signal)).trim() === "done") return;
+    if (held) {
+      // Ending it on `over` kills all it started. What it says is read from its files, as for the others.
+      void runProgram(box, `umask 077\necho $$ > ${dir}/pid\nexec ${run}`, `Running the ${what}`, limitMs + 60_000, over.signal).catch((cause: unknown) => {
+        refused = cause;
+      });
+    }
     started();
     const deadline = Date.now() + limitMs;
-    for (let failures = 0; answer === "running"; ) {
+    for (let failures = 0; answer === "running" || answer === "waiting"; ) {
       if (Date.now() >= deadline) throw new InitScriptFailed(`The ${what} took longer than ${Math.round(limitMs / 60_000)} minutes.`);
       try {
         answer = (await runProgram(box, look, `Waiting for the ${what}`, (pollSeconds + 40) * 1000, signal)).trim();
@@ -124,8 +137,10 @@ export async function runInitScript(
         if (++failures >= pollTries) throw error;
         await sleep(2_000);
       }
+      if (answer === "waiting" && refused) throw refused;
     }
   } catch (error) {
+    over.abort();
     await runProgram(box, kill, `Stopping the ${what}`, 30_000).catch(() => {});
     throw error;
   }

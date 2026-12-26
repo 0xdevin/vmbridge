@@ -1,0 +1,292 @@
+import { describe, expect, test } from "bun:test";
+import type { ExecInput, OutputChunk } from "@opencoredev/sandbox-sdk/provider";
+import { providers } from "../src/providers/index.ts";
+import { quietRobotNative } from "../src/providers/quietrobot-native.ts";
+import { sdkDriver } from "../src/providers/sdk.ts";
+import { isNoCapacity } from "../src/providers/types.ts";
+
+interface Call {
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  headers: Headers;
+  body: string;
+}
+
+/** `events` is a finished output stream. `open` is one that never ends, as a running command's does not. */
+type Answer = { status?: number; headers?: Record<string, string>; json?: unknown; events?: [string, unknown][]; open?: true; lost?: true };
+
+/** A fake Quiet Robot API: `route` answers each call, and every call is recorded. */
+function fakeQuietRobot(route: (call: Call) => Answer, { key = () => "qr_live_secret", region }: { key?: () => string; region?: string } = {}) {
+  const calls: Call[] = [];
+  const fetch = async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    const body = init.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init.body ?? "");
+    const call = { method: init.method ?? "GET", path: url.pathname.replace("/api/v1", ""), query: url.searchParams, headers: new Headers(init.headers), body };
+    calls.push(call);
+    const answer = route(call);
+    if (answer.lost) throw new TypeError("connection reset");
+    if (answer.open) {
+      return new Response(new ReadableStream<Uint8Array>({ start: (controller) => init.signal?.addEventListener("abort", () => controller.error(init.signal!.reason)) }));
+    }
+    if (answer.events) return new Response(answer.events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(""));
+    return Response.json(answer.json ?? {}, { status: answer.status ?? 200, headers: answer.headers });
+  };
+  return { calls, provider: quietRobotNative(key, { region, fetch, settleMs: 20 }) };
+}
+
+const sandbox = (status: string, more: Record<string, unknown> = {}) => ({
+  id: "sbx_1",
+  status,
+  egress: { mode: "open", allow: [] },
+  memoryKept: null,
+  metadata: {},
+  createdAt: "2026-12-26T10:00:00Z",
+  ...more,
+});
+const refused = (status: number, code: string, more: Record<string, unknown> = {}): Answer => ({ status, json: { error: { code, message: "Quiet Robot's own words.", ...more } } });
+const execution = (status: string, more: Record<string, unknown> = {}) => ({ id: "exe_1", status, exitCode: null, stdout: null, stderr: null, approval: null, ...more });
+const done = (exitCode: number | null, more: Record<string, unknown> = {}): [string, unknown] => ["done", { status: "completed", exitCode, timedOut: false, ...more }];
+
+/** Answers for a command that ends at once, and nothing for the rest. */
+const commands = (call: Call): Answer | undefined => {
+  if (call.path === "/sandboxes/sbx_1/exec") return { json: execution("running") };
+  if (call.path === "/executions/exe_1/output") return { events: [done(0)] };
+};
+
+/** Runs a command through the driver and collects what it prints. */
+async function run(provider: ReturnType<typeof quietRobotNative>, input: Partial<ExecInput> = {}) {
+  const chunks: OutputChunk[] = [];
+  const result = await provider.exec("sbx_1", { command: "echo hi", cwd: "/workspace", env: {}, timeoutMs: 60_000, onChunk: (chunk) => chunks.push(chunk), ...input });
+  return { result, chunks };
+}
+
+describe("Quiet Robot VMs", () => {
+  test("a new VM gets the size, labels, a name from its key, an hour until it pauses, and /workspace in the home folder", async () => {
+    const metadata = { vmbridge: "b1", "sandbox-sdk": "1", "sandbox-sdk-key": "vm-1" };
+    const { calls, provider } = fakeQuietRobot((call) => {
+      if (call.method === "GET" && call.path === "/sandboxes") return { json: { sandboxes: [], more: false } };
+      return commands(call) ?? { json: sandbox("running", { metadata }) };
+    }, { region: "eu-frankfurt" });
+    const driver = sdkDriver({ id: "quietrobot", provider, sleep: "pause" });
+    const created = await driver.create({ key: "vm-1", size: providers.quietrobot.sizes[1]!, labels: { vmbridge: "b1" }, ports: [3773] });
+    expect(created.id).toBe("sbx_1");
+    const create = calls.find((call) => call.method === "POST" && call.path === "/sandboxes")!;
+    expect(JSON.parse(create.body)).toEqual({
+      name: "vmb-vm-1",
+      template: "base",
+      cpus: 2,
+      memoryMb: 4096,
+      diskGb: 8,
+      region: "eu-frankfurt",
+      durable: true,
+      timeoutSec: 3600,
+      metadata,
+    });
+    expect(create.headers.get("authorization")).toBe("Bearer qr_live_secret");
+    expect(create.headers.get("idempotency-key")).toBeTruthy();
+    const { cmd } = JSON.parse(calls.find((call) => call.path.endsWith("/exec"))!.body) as { cmd: string };
+    expect(cmd).toContain("mount --bind /home/sandbox/.workspace /workspace");
+    expect(cmd).toContain("/workspace/.vmbridge/npm");
+  });
+
+  test("a VM whose /workspace could not be made is deleted", async () => {
+    const { calls, provider } = fakeQuietRobot((call) => {
+      if (call.path === "/executions/exe_1/output") return { events: [["stderr", { data: "mount: denied", offset: 13 }], done(32)] };
+      return commands(call) ?? { json: sandbox("running") };
+    });
+    await expect(provider.create({ key: "vm-1", labels: {} } as never)).rejects.toThrow("mount: denied");
+    expect(calls.at(-1)).toMatchObject({ method: "DELETE", path: "/sandboxes/sbx_1" });
+  });
+
+  test("the hosts a VM may reach go with its create, and one that does not confirm them is deleted", async () => {
+    const answer = (egress: unknown) => fakeQuietRobot((call) => commands(call) ?? { json: sandbox("running", { egress }) });
+    const create = { key: "vm-1", labels: {}, network: { allow: ["github.com"] } } as never;
+    const good = answer({ mode: "allowlist", allow: ["github.com"] });
+    await good.provider.create(create);
+    expect(JSON.parse(good.calls[0]!.body).egress).toEqual({ mode: "allowlist", allow: ["github.com"], deny: [] });
+    for (const egress of [{ mode: "open", allow: [] }, { mode: "allowlist", allow: ["github.com", "pypi.org"] }]) {
+      const bad = answer(egress);
+      await expect(bad.provider.create(create)).rejects.toThrow("did not confirm");
+      expect(bad.calls.at(-1)!.method).toBe("DELETE");
+    }
+    expect(await answer({ mode: "open", allow: [] }).provider.hosts("sbx_1")).toBeNull();
+    expect(await answer({ mode: "deny", allow: ["left.over"] }).provider.hosts("sbx_1")).toEqual([]);
+  });
+
+  test("states: only a running VM counts as running, and a stopped one is gone", async () => {
+    const at = (status: string) => fakeQuietRobot(() => ({ json: sandbox(status) })).provider.connect("sbx_1");
+    for (const status of ["starting", "pausing", "paused", "archived"]) expect((await at(status)).state).toBe("paused");
+    expect((await at("running")).state).toBe("running");
+    expect((await at("error")).state).toBe("stopped");
+    await expect(at("stopped")).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  test("a list that is cut short is refused rather than read as VMs being gone", async () => {
+    const { calls, provider } = fakeQuietRobot(() => ({ json: { sandboxes: [sandbox("paused")], more: true } }));
+    await expect(provider.list({ vmbridge: "b1" })).rejects.toThrow("at most 500");
+    expect(calls[0]!.query.getAll("metadata")).toEqual(["vmbridge=b1"]);
+  });
+
+  test("a wake gives the VM its full hour again, and makes /workspace again only when its memory was not kept", async () => {
+    for (const memoryKept of [true, false]) {
+      const { calls, provider } = fakeQuietRobot((call) => commands(call) ?? { json: sandbox("running", { memoryKept }) });
+      await provider.resume("sbx_1");
+      expect(calls.some((call) => call.path.endsWith("/exec"))).toBe(!memoryKept);
+      await provider.extend("sbx_1");
+      expect(calls.at(-1)).toMatchObject({ method: "POST", path: "/sandboxes/sbx_1/timeout", body: '{"timeoutSec":3600}' });
+    }
+  });
+
+  test("a pause waits for a command that is just ending, and one whose answer was lost is looked up", async () => {
+    let busy = 1;
+    const waits = fakeQuietRobot((call) => (call.path.endsWith("/pause") && busy-- > 0 ? refused(409, "busy") : { json: sandbox("paused") }));
+    await waits.provider.pause("sbx_1");
+    expect(waits.calls.map((call) => call.path)).toEqual(["/sandboxes/sbx_1/pause", "/sandboxes/sbx_1/pause"]);
+
+    const after = (pause: Answer, status: string) => fakeQuietRobot((call) => (call.path.endsWith("/pause") ? pause : { json: sandbox(status) })).provider.pause("sbx_1");
+    await after({ lost: true }, "paused");
+    await after(refused(524, "http_error"), "archived");
+    await expect(after({ lost: true }, "running")).rejects.toMatchObject({ code: "unavailable" });
+    await expect(after(refused(409, "files_unreadable"), "paused")).rejects.toThrow("own words");
+  });
+});
+
+describe("Quiet Robot commands", () => {
+  test("a command runs in the background, and its output is read as it comes", async () => {
+    const { calls, provider } = fakeQuietRobot((call) =>
+      call.path.endsWith("/output")
+        ? { events: [["start", {}], ["stdout", { data: "hi\n", offset: 3 }], ["stderr", { data: "oh\n", offset: 3 }], done(3)] }
+        : { json: execution("running") },
+    );
+    const { result, chunks } = await run(provider, { stdin: "in", env: { A: "1" } });
+    expect(result).toEqual({ exitCode: 3, timedOut: false });
+    expect(chunks).toEqual([{ stream: "stdout", text: "hi\n" }, { stream: "stderr", text: "oh\n" }]);
+    expect(JSON.parse(calls[0]!.body)).toEqual({ cmd: "echo hi", cwd: "/workspace", env: { A: "1" }, stdin: "in", background: true, sudo: "auto", timeoutMs: 120_000 });
+  });
+
+  test("a stream that breaks off goes on where it was", async () => {
+    let streams = 0;
+    const { calls, provider } = fakeQuietRobot((call) => {
+      if (!call.path.endsWith("/output")) return { json: execution("running") };
+      return streams++ === 0 ? { events: [["stdout", { data: "one", offset: 3 }]] } : { events: [["stdout", { data: "two", offset: 6 }], done(0)] };
+    });
+    const { chunks } = await run(provider);
+    expect(chunks.map((chunk) => chunk.text).join("")).toBe("onetwo");
+    expect(calls.at(-1)!.query.get("out")).toBe("3");
+  });
+
+  test("a start whose answer was lost is not run twice", async () => {
+    let starts = 0;
+    const { calls, provider } = fakeQuietRobot((call) => {
+      if (call.path.endsWith("/output")) return { events: [done(0)] };
+      if (call.path.endsWith("/exec")) return starts++ === 0 ? { lost: true } : refused(409, "idempotency_replay_not_stored", { executionId: "exe_1" });
+      return { json: execution("running") };
+    });
+    expect((await run(provider)).result.exitCode).toBe(0);
+    const sent = calls.filter((call) => call.path.endsWith("/exec")).map((call) => call.headers.get("idempotency-key"));
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toBe(sent[1]!);
+  });
+
+  test("a timeout and a cancel kill the command", async () => {
+    const stopped = async (input: Partial<ExecInput>) => {
+      // The output never ends, as with something the command left running.
+      const { calls, provider } = fakeQuietRobot((call) => (call.path.endsWith("/output") ? { open: true } : { json: execution("running") }));
+      const { result } = await run(provider, input);
+      expect(result).toEqual({ exitCode: null, timedOut: true });
+      expect(calls.find((call) => call.path.endsWith("/kill"))!.body).toBe('{"signal":"KILL"}');
+    };
+    await Promise.all([stopped({ timeoutMs: 30 }), stopped({ signal: AbortSignal.timeout(30) })]);
+  });
+
+  test("lost output, a held command and one the VM dropped are errors, never a result", async () => {
+    const ends = (events: [string, unknown][]) =>
+      run(fakeQuietRobot((call) => (call.path.endsWith("/output") ? { events } : { json: execution("running", { stderr: "the VM went away" }) })).provider);
+    await expect(ends([["missed", { bytes: 9 }], done(0)])).rejects.toThrow("9 bytes of it are lost");
+    await expect(ends([done(null, { status: "failed" })])).rejects.toThrow("the VM went away");
+    const held = fakeQuietRobot(() => ({ status: 202, json: execution("pending_approval", { approval: { reason: "Privilege escalation" } }) }));
+    await expect(run(held.provider)).rejects.toThrow("Privilege escalation");
+  });
+
+  test("a long stdin goes up as a file", async () => {
+    const { calls, provider } = fakeQuietRobot((call) => commands(call) ?? {});
+    await run(provider, { stdin: "x".repeat(1_000_000) });
+    expect(calls[0]).toMatchObject({ method: "PUT", path: "/sandboxes/sbx_1/files" });
+    const body = JSON.parse(calls[1]!.body) as { cmd: string; stdin?: string };
+    expect(body.cmd).toStartWith(`exec < ${calls[0]!.query.get("path")}`);
+    expect(body.stdin).toBeUndefined();
+  });
+});
+
+describe("Quiet Robot files and previews", () => {
+  test("files in /workspace are asked for by the folder behind it, and a long one goes up in parts", async () => {
+    const { calls, provider } = fakeQuietRobot((call) =>
+      call.path.endsWith("/list") ? { json: { entries: [{ path: "/home/sandbox/.workspace/a/b", type: "dir", size: 0, modified: "2026-12-26T10:00:00Z" }] } } : {},
+    );
+    await provider.files.write("sbx_1", "/workspace/a/big", new Uint8Array(9 * 1024 * 1024));
+    expect(calls.map((call) => [call.query.get("path"), call.query.get("offset")])).toEqual([
+      ["/home/sandbox/.workspace/a/big", "0"],
+      ["/home/sandbox/.workspace/a/big", String(8 * 1024 * 1024)],
+    ]);
+    expect(await provider.files.list!("sbx_1", "/workspace/a")).toMatchObject([{ path: "/workspace/a/b", type: "directory" }]);
+    await provider.files.write("sbx_1", "/workspaces/x", new Uint8Array(1));
+    expect(calls.at(-1)!.query.get("path")).toBe("/workspaces/x");
+  });
+
+  test("a link into /workspace is read at its real path, and a missing file is a missing file", async () => {
+    const { calls, provider } = fakeQuietRobot((call) => {
+      if (call.path.endsWith("/exec")) {
+        const { env } = JSON.parse(call.body) as { env: Record<string, string> };
+        return { json: execution("completed", env.VMBRIDGE_PATH === "/workspace/link" ? { exitCode: 0, stdout: "/workspace/real" } : { exitCode: 0, stdout: "" }) };
+      }
+      return call.query.get("path")!.endsWith("/real") ? { json: "ok" } : refused(404, "file_error");
+    });
+    expect(new TextDecoder().decode(await provider.files.read("sbx_1", "/workspace/link"))).toBe('"ok"');
+    expect(calls.at(-1)!.query.get("path")).toBe("/home/sandbox/.workspace/real");
+    await expect(provider.files.read("sbx_1", "/workspace/none")).rejects.toMatchObject({ code: "file_not_found" });
+  });
+
+  test("ports opened at once keep each other, stay private and are asked for once", async () => {
+    let ports: { port: number; access: string }[] = [{ port: 8000, access: "public" }];
+    const shown = () => ports.map((entry) => ({ ...entry, url: `https://${entry.port}.example`, token: entry.access === "private" ? `t${entry.port}` : null, expiresAt: null, expired: false }));
+    const { calls, provider } = fakeQuietRobot((call) => {
+      if (call.method === "PUT") ports = (JSON.parse(call.body) as { ports: typeof ports }).ports.map(({ port, access }) => ({ port, access }));
+      return { json: { ports: shown() } };
+    });
+    const [first, second] = await Promise.all([provider.previewUrl("sbx_1", 3773), provider.previewUrl("sbx_1", 4096)]);
+    expect(first).toEqual({ url: "https://3773.example", headers: { "X-QR-Preview-Token": "t3773" } });
+    expect(second.headers).toEqual({ "X-QR-Preview-Token": "t4096" });
+    expect(ports).toEqual([{ port: 8000, access: "public" }, { port: 3773, access: "private" }, { port: 4096, access: "private" }]);
+    const before = calls.length;
+    await provider.previewUrl("sbx_1", 3773);
+    expect(calls).toHaveLength(before);
+  });
+});
+
+describe("Quiet Robot refusals", () => {
+  test("each says what to do, and capacity and limits are told apart", async () => {
+    const error = async (answer: Answer) => fakeQuietRobot(() => answer).provider.connect("sbx_1").then(() => null, (cause: unknown) => cause as Error & { code: string });
+    expect(await error(refused(401, "unauthorized"))).toMatchObject({ code: "auth", message: expect.stringContaining("app/dashboard/keys") });
+    expect(await error(refused(403, "insufficient_scope"))).toMatchObject({ code: "auth", message: expect.stringContaining("can only read") });
+    expect(await error(refused(403, "plan_limit"))).toMatchObject({ code: "quota", message: expect.stringContaining("own words") });
+    expect(await error(refused(404, "not_found"))).toMatchObject({ code: "not_found" });
+    expect(isNoCapacity(await error(refused(503, "capacity")))).toBe(true);
+  });
+
+  test("a rate limit waits as long as it is told", async () => {
+    let limited = true;
+    const { calls, provider } = fakeQuietRobot(() => {
+      if (!limited) return { json: sandbox("running") };
+      limited = false;
+      return { ...refused(429, "rate_limited"), headers: { "retry-after": "0" } };
+    });
+    expect((await provider.connect("sbx_1")).state).toBe("running");
+    expect(calls).toHaveLength(2);
+  });
+
+  test("the key check passes on a sandbox that does not exist, and refuses a key that can only read", async () => {
+    await fakeQuietRobot(() => refused(404, "not_found")).provider.verify();
+    await expect(fakeQuietRobot(() => refused(403, "insufficient_scope")).provider.verify()).rejects.toThrow("full access");
+  });
+});
