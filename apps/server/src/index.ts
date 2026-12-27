@@ -267,10 +267,9 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const served = () => ({ hosts: listeners.hosts(), port: listeners.port, fixed: host !== undefined, localNetwork: settings.get("localNetwork"), publicUrl });
   network = new BunNetwork({ served, applyAddresses: () => listeners.apply(), settings, secrets, tunnel: () => tunnel });
   // Only the release binary checks (below): from source, `git pull` updates.
-  const release = releaseCheck(settings, version, () => {
-    fleet.emit("changed");
-    updates.notify();
-  });
+  // Its notification waits for the next run of `updates.job`. The first check runs before the menu bar app has connected,
+  // and VM Bridge's own notifications show Script Editor's icon.
+  const release = releaseCheck(settings, version, () => fleet.emit("changed"));
   const updates = new Updates({
     settings,
     store: bridge.store,
@@ -287,7 +286,8 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const capy = new CapyConnector({ secrets, traffic, fleet, sandboxes: capySandboxes, dir });
   const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, updates, menubar: options.menubar ?? null, capy });
   gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
-  if (process.platform === "darwin") {
+  // Bun sets NODE_ENV in tests, whose notices are not for the person at this Mac.
+  if (process.platform === "darwin" && process.env.NODE_ENV !== "test") {
     fleet.on("notice", (notice) => {
       if (!admin.notified) notifyMac(notice);
     });
