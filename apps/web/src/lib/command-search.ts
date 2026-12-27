@@ -26,6 +26,10 @@ function normalize(text: string) {
 
 const filler = /^(go|open|show|find|take|where|how|do|can|i|me|my|to|the|a|an|please|in|on|for)$/;
 
+function matchesVm({ vmId, action, label, alias }: Searchable, names: Set<string>) {
+  return vmId && !action && [label, alias, vmId].some((value) => value && names.has(literalWords(value)));
+}
+
 /** Rank visible names above synonyms. Keep the original order (including VM priority) within a tie. */
 export function searchCommands<T extends Searchable>(items: T[], search: string) {
   const query = normalize(search);
@@ -40,6 +44,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   const argument = tokens.slice(start + 1).join(" ");
   const instruction = verb ? `${verb} ${argument}`.trim() : query;
   const command = instruction.replace(/^(?:open|show(?: me)?|go to|take me to|find) /, "");
+  const exactNames = new Set([literalWords(search), literalWords(command)]);
   const destination = normalize(command) || phrase;
   const actionPhrase = normalize(command.replace(/^logs? (?:for )?/, "logs for "));
 
@@ -54,16 +59,21 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   const namedWake = requested.wake && argument !== "";
   const wakeName = namedWake ? literalWords(verb === "wake" ? argument.replace(/^up /, "") : argument) : "";
   if (namedWake) {
+    // A VM can itself be named "wake api". Typing its name should only open its details.
+    const exact = items.filter((item) => matchesVm(item, exactNames));
+    if (exact.length) return exact;
     if (!wakeName) return [];
     // "wake up api" can name either "api" or "up api". Keep both interpretations until we know the target is unique.
     const names = new Set([wakeName, literalWords(argument)]);
-    const matches = items.filter((item) => item.vmId && !item.action && [item.label, item.alias, item.vmId].some((value) => value && names.has(literalWords(value))));
+    const matches = items.filter((item) => matchesVm(item, names));
     if (matches.length > 1) return matches;
     const vm = matches[0];
     if (vm) return [items.find((item) => item.action === "wake" && item.vmId === vm.vmId) ?? vm];
   }
 
-  function score({ label, alias, keywords, action, vmId }: T) {
+  function score(item: T) {
+    if (matchesVm(item, exactNames)) return 2;
+    const { label, alias, keywords, action, vmId } = item;
     if (action && !requested[action]) return 0;
     // Bare "wake" lists choices. Never use synonyms or fuzzy matching to start a VM.
     if (action === "wake") {

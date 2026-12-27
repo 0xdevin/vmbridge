@@ -178,3 +178,25 @@ test("wake up can be part of the command or the VM name", () => {
   expect(searchCommands([wake, api], "wake up api")).toEqual([wake]);
   expect(searchCommands([wake, api, upApi], "wake api")).toEqual([wake]);
 });
+
+test("a full VM name or alias that looks like a wake command opens only that VM", () => {
+  const api = { label: "api", vmId: "one", keywords: "" };
+  const wake = { label: "Wake api", vmId: "one", action: "wake", keywords: "resume" } as const;
+  for (const name of ["wake api", "resume api", "wake up api", "please wake api"]) {
+    const vm = { label: name, vmId: "two", keywords: "" };
+    const repo = { ...vm, label: "backend", alias: name };
+    expect(searchCommands([api, wake, vm], name)).toEqual([vm]);
+    expect(searchCommands([api, wake, repo], name)).toEqual([repo]);
+    expect(searchCommands([api, wake], name)).toEqual([wake]);
+  }
+});
+
+test("explicit navigation to a VM outranks a competing logs shortcut", () => {
+  const logs = { label: "Logs for api", action: "logs", keywords: "" } as const;
+  const vm = { label: "logs api", vmId: "two", keywords: "" };
+  const repo = { ...vm, label: "backend", alias: vm.label };
+  expect(searchCommands([logs, vm], "open logs api")[0]).toBe(vm);
+  expect(searchCommands([logs, repo], "open logs api")[0]).toBe(repo);
+  expect(searchCommands([logs, vm], "logs api")).toContain(logs);
+  expect(searchCommands([logs], "open logs api")[0]).toBe(logs);
+});
