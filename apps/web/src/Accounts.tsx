@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon, ServerStack01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
+import { LinkSquare02Icon, Settings01Icon } from "@hugeicons/core-free-icons";
 import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type KeySetup, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderLimit, type ProviderListing, raisedLimitVcpus, releaseWarning, type SelectOption } from "@vmbridge/contracts";
 import {
   AlertDialog,
@@ -27,18 +27,17 @@ import { githubTokenRisks } from "@/lib/github-token";
 import { cn } from "@/lib/utils";
 import { interrupts } from "@/lib/vm-status";
 import { ago, api, elapsed, useTick } from "./api.ts";
-import { AgentLogo, CapyLogo, ProviderLogo } from "./brand.tsx";
+import { AgentLogo, ProviderLogo } from "./brand.tsx";
 import { Capy } from "./Capy.tsx";
 import { CopyButton, CopyTextButton } from "./CopyButton.tsx";
 import { GitHubApps } from "./GitHubApps.tsx";
 import { McpServers } from "./McpServers.tsx";
 import { Row, useList } from "./motion.tsx";
-import { Page, Section, type Tab } from "./Page.tsx";
+import { accountTabs } from "./navigation.tsx";
+import { Page, Section } from "./Page.tsx";
 import { sizePrice } from "./price.tsx";
 import { Private } from "./Private.tsx";
 import { sendEach } from "./Vms.tsx";
-
-type AccountsTab = "provider" | "github" | "agents" | "mcp" | "capy";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
@@ -71,16 +70,16 @@ const savedTokens = ({ github, githubOwners }: Overview) => [...(github ? [{ own
 
 export function Accounts({ overview }: { overview: Overview }) {
   const risky = savedTokens(overview).some(({ owner, account }) => savedTokenRepos(overview, owner)?.length !== 0 && githubTokenRisks(account).length > 0);
-  const tabs: Tab<AccountsTab>[] = [
-    { id: "provider", label: "Providers", icon: Plug01Icon, attention: !overview.setup.provider },
-    { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github || risky },
-    { id: "agents", label: "Agent sign-in", icon: Robot01Icon, attention: !overview.setup.agents },
-    { id: "mcp", label: "MCP servers", icon: ServerStack01Icon },
-    ...(overview.capy ? [{ id: "capy" as const, label: "Capy", icon: <CapyLogo className="size-5 max-md:hidden" />, attention: overview.capy.state === "failed" }] : []),
-  ];
+  const tabs = accountTabs(overview);
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
+  const attention: Partial<Record<typeof tab, boolean>> = {
+    provider: !overview.setup.provider,
+    github: !overview.setup.github || risky,
+    agents: !overview.setup.agents,
+    capy: overview.capy?.state === "failed",
+  };
   return (
-    <Page title="Accounts" tabs={tabs} tab={tab} onTab={setTab}>
+    <Page title="Accounts" tabs={tabs.map((entry) => ({ ...entry, attention: attention[entry.id] }))} tab={tab} onTab={setTab}>
       {tab === "provider" && <Providers overview={overview} />}
       {tab === "github" && (
         <>

@@ -1,0 +1,111 @@
+import {
+  Analytics01Icon,
+  ChartLineData01Icon,
+  Coins01Icon,
+  CommandLineIcon,
+  ComputerIcon,
+  DocumentCodeIcon,
+  Download04Icon,
+  File01Icon,
+  FlowConnectionIcon,
+  GitBranchIcon,
+  GithubIcon,
+  GlobalIcon,
+  Key01Icon,
+  LaptopIcon,
+  MagicWand01Icon,
+  Notification01Icon,
+  Plug01Icon,
+  Robot01Icon,
+  ServerStack01Icon,
+  Settings01Icon,
+  UserAccountIcon,
+} from "@hugeicons/core-free-icons";
+import type { Overview } from "@vmbridge/contracts";
+import { CapyLogo } from "./brand.tsx";
+import type { Tab } from "./Page.tsx";
+
+export const views = [
+  { id: "canvas", label: "VMs", icon: FlowConnectionIcon, keywords: "virtual machines fleet canvas list dashboard home" },
+  { id: "logs", label: "Logs", icon: File01Icon, keywords: "traffic requests events errors history" },
+  { id: "usage", label: "Usage", icon: Analytics01Icon, keywords: "reports stats" },
+  { id: "accounts", label: "Accounts", icon: UserAccountIcon, keywords: "connections integrations setup" },
+  { id: "skills", label: "Skills", icon: MagicWand01Icon, keywords: "skills.sh" },
+  { id: "settings", label: "Settings", icon: Settings01Icon, keywords: "preferences configuration" },
+] as const;
+
+export const usageTabs = [
+  { id: "costs", label: "Costs", icon: Coins01Icon, keywords: "prices pricing spend spending budget limit billing money sales" },
+  { id: "activity", label: "Activity", icon: ChartLineData01Icon, keywords: "analytics charts threads turns models awake time" },
+] as const;
+
+const accounts = [
+  { id: "provider", label: "Providers", icon: Plug01Icon, keywords: "vm cloud hosting default add connect api keys sign-in" },
+  { id: "github", label: "GitHub", icon: GithubIcon, keywords: "git hub token pat apps connect sign-in" },
+  {
+    id: "agents",
+    label: "Agent sign-in",
+    icon: Robot01Icon,
+    keywords: "agents harness ade ide ai auth authentication credentials profiles codex claude code opencode openai anthropic",
+  },
+  { id: "mcp", label: "MCP servers", icon: ServerStack01Icon, keywords: "model context protocol tools" },
+  { id: "capy", label: "Capy", icon: <CapyLogo className="size-5" />, keywords: "capy.ai sandboxes" },
+] as const;
+
+const skills = [
+  { id: "installed", label: "Installed", icon: MagicWand01Icon, keywords: "install add upload skills.sh" },
+  { id: "machine", label: "This machine", icon: ComputerIcon, keywords: "local computer sync" },
+  { id: "instructions", label: "Instructions", icon: DocumentCodeIcon, keywords: "agents.md claude.md rules prompts" },
+] as const;
+
+export const settingsTabs = [
+  { id: "vms", label: "VMs", icon: ComputerIcon, keywords: "machine name pick size idle sleep after timeout t3 version feedback cards fleet agent access other" },
+  { id: "repos", label: "Repositories", icon: GitBranchIcon, keywords: "repos projects rules setup scripts" },
+  { id: "env", label: "Environment", icon: CommandLineIcon, keywords: "env variables secrets dotenv" },
+  { id: "devices", label: "Devices", icon: LaptopIcon, keywords: "pair connect link qr clients browsers access sessions" },
+  { id: "notifications", label: "Notifications", icon: Notification01Icon, keywords: "alerts phone chat browser slack ntfy webhook" },
+  { id: "addresses", label: "Addresses", icon: GlobalIcon, keywords: "url test connection network local tailscale https cloudflare tunnel domain" },
+  { id: "updates", label: "Updates", icon: Download04Icon, keywords: "release upgrade version automatic menu bar app menubar" },
+  { id: "password", label: "Password", icon: Key01Icon, keywords: "change reset security dashboard" },
+] as const;
+
+export function accountTabs({ capy }: Pick<Overview, "capy">) {
+  return accounts.filter((entry) => entry.id !== "capy" || capy);
+}
+
+export function skillTabs({ machine }: Pick<Overview, "machine">) {
+  return skills.filter((entry) => entry.id !== "machine" || machine);
+}
+
+export type View = (typeof views)[number]["id"];
+
+interface ViewTabs {
+  usage: (typeof usageTabs)[number]["id"];
+  accounts: (typeof accounts)[number]["id"];
+  skills: (typeof skills)[number]["id"];
+  settings: (typeof settingsTabs)[number]["id"];
+}
+
+export type Place = {
+  [V in View]: {
+    view: V;
+    tab?: V extends keyof ViewTabs ? ViewTabs[V] : never;
+    vm?: V extends "canvas" ? string : never;
+    q?: V extends "logs" ? string : never;
+  };
+}[View];
+
+/** The same destinations and visibility rules as the sidebar and each page's tabs. */
+export function destinations(overview: Pick<Overview, "machine" | "capy">) {
+  const entries: (Tab<string> & { keywords: string; place: Place })[] = [
+    ...views.map((entry) => ({ ...entry, place: { view: entry.id } })),
+    ...usageTabs.map((entry) => ({ ...entry, place: { view: "usage", tab: entry.id } as const })),
+    ...accountTabs(overview).map((entry) => ({ ...entry, place: { view: "accounts", tab: entry.id } as const })),
+    ...skillTabs(overview).map((entry) => ({ ...entry, place: { view: "skills", tab: entry.id } as const })),
+    ...settingsTabs.map((entry) => ({ ...entry, place: { view: "settings", tab: entry.id } as const })),
+  ];
+  return entries.map(({ label, icon, keywords, place }) => {
+    const parent = place.tab ? views.find((entry) => entry.id === place.view)?.label : undefined;
+    return { label, icon, parent, keywords: parent ? `${parent} ${keywords}` : keywords, place };
+  });
+}

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
-import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, Download04Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Notification01Icon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
+import { Add01Icon, Cancel01Icon, CommandLineIcon, Delete02Icon, GithubIcon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
 import { agentFeedbackModes, fleetAccessLevels, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type FleetAccess, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,29 +23,17 @@ import { CopyButton } from "./CopyButton.tsx";
 import { Devices } from "./Devices.tsx";
 import { Environment } from "./Environment.tsx";
 import { Notifications } from "./Notifications.tsx";
-import { Page, Section, type Tab } from "./Page.tsx";
+import { settingsTabs as tabs } from "./navigation.tsx";
+import { Page, Section } from "./Page.tsx";
 import { PeakUse } from "./PeakUse.tsx";
 import { hasSizes, SizeOption } from "./price.tsx";
 import { optionNotes, RepoOptionsDialog } from "./RepoOptions.tsx";
 import { SetupScriptDialog, SetupStatus } from "./RepoSetup.tsx";
 import { Updates } from "./Updates.tsx";
 
-export type SettingsTab = "vms" | "repos" | "env" | "devices" | "notifications" | "addresses" | "updates" | "password";
-
-const tabs: Tab<SettingsTab>[] = [
-  { id: "vms", label: "VMs", icon: ComputerIcon },
-  { id: "repos", label: "Repositories", icon: GitBranchIcon },
-  { id: "env", label: "Environment", icon: CommandLineIcon },
-  { id: "devices", label: "Devices", icon: LaptopIcon },
-  { id: "notifications", label: "Notifications", icon: Notification01Icon },
-  { id: "addresses", label: "Addresses", icon: GlobalIcon },
-  { id: "updates", label: "Updates", icon: Download04Icon },
-  { id: "password", label: "Password", icon: Key01Icon },
-];
-
 export function Settings({ overview, traffic, onLoggedOut }: { overview: Overview; traffic: TrafficEvent[]; onLoggedOut: () => void }) {
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault("vms"));
-  const attention: Partial<Record<SettingsTab, boolean>> = { updates: overview.bridge.update !== null, password: overview.password.short };
+  const attention: Partial<Record<typeof tab, boolean>> = { updates: overview.bridge.update !== null, password: overview.password.short };
   return (
     <Page title="Settings" tabs={tabs.map((entry) => ({ ...entry, attention: attention[entry.id] }))} tab={tab} onTab={setTab}>
       {tab === "vms" && <VmSettings overview={overview} />}
