@@ -11,11 +11,15 @@ export interface Searchable {
   action?: "wake" | "logs" | "new";
 }
 
-function normalize(text: string) {
+function literalWords(text: string) {
   return text
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim()
+    .trim();
+}
+
+function normalize(text: string) {
+  return literalWords(text)
     .replace(/\b(?:log|sign)(?: me)? ?in(?:s|to)?\b/g, "signin")
     .replace(/\bvirtual machines?\b/g, "vm");
 }
@@ -30,35 +34,43 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   const phrase = words.join(" ") || query;
   // Strip leading instructions before splitting names like "my-api" or "for-work" into words.
   const tokens = search.trim().toLowerCase().split(/\s+/);
-  const start = tokens.findIndex((word) => !filler.test(word));
-  const command = start < 0 ? query : tokens.slice(start).join(" ");
+  const prefix = tokens.map(literalWords);
+  const start = prefix.findIndex((word) => word && !filler.test(word));
+  const verb = prefix[start];
+  const command = verb ? [verb, ...tokens.slice(start + 1)].join(" ") : query;
   const destination = normalize(command) || phrase;
-  const actionPhrase = normalize(command.replace(/^(?:resume|wake up) /, "wake ").replace(/^logs? (?:for )?/, "logs for "));
+  const actionPhrase = normalize(command.replace(/^logs? (?:for )?/, "logs for "));
 
   const requested = {
-    wake: tokens[start] === "wake" || tokens[start] === "resume",
+    wake: verb === "wake" || verb === "resume",
     logs: words.includes("logs") || words.includes("log"),
     new: words.some((word) => /^(new|create|launch|provision)$/.test(word)),
   };
 
   // Resolve the name against all VMs before considering which ones can wake. An unavailable
   // or ambiguous target should open its details, never start another VM with a similar name.
-  if (requested.wake && actionPhrase.startsWith("wake ")) {
-    const name = actionPhrase.slice("wake ".length);
-    const matches = items.filter((item) => item.vmId && !item.action && [item.label, item.alias, item.vmId].some((value) => value && normalize(value) === name));
+  const namedWake = requested.wake && start + 1 < tokens.length;
+  const wakeName = namedWake ? literalWords(command.replace(/^(?:wake up|wake|resume) /, "")) : "";
+  if (namedWake) {
+    if (!wakeName) return [];
+    const matches = items.filter((item) => item.vmId && !item.action && [item.label, item.alias, item.vmId].some((value) => value && literalWords(value) === wakeName));
     if (matches.length > 1) return matches;
     const vm = matches[0];
     if (vm) return [items.find((item) => item.action === "wake" && item.vmId === vm.vmId) ?? vm];
   }
 
-  function score({ label, alias, keywords, action }: T) {
+  function score({ label, alias, keywords, action, vmId }: T) {
     if (action && !requested[action]) return 0;
+    // Bare "wake" lists choices. Never use synonyms or fuzzy matching to start a VM.
+    if (action === "wake") {
+      if (!namedWake) return 1;
+      return [label, alias].some((value) => value && literalWords(value) === `wake ${wakeName}`) ? 1 : 0;
+    }
     const title = normalize(label);
     const alternate = alias && normalize(alias);
     if (title === query) return 1;
     if (alternate === query) return 0.99;
-    // "Please wake vm-abc123" must beat "Wake vm-abc123-old" even under a repository title.
-    const target = action ? actionPhrase : destination;
+    const target = action ? actionPhrase : vmId && wakeName ? wakeName : destination;
     if (title === target) return 0.98;
     if (alternate === target) return 0.97;
     if (!action && title === phrase) return 0.96;

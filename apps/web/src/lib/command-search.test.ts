@@ -119,6 +119,9 @@ test("words inside a VM name survive command prefixes", () => {
   expect(top("show logs for my-api")).toBe("Logs for my-api");
   expect(top("wake my-api")).toBe("Wake my-api");
   expect(top("please wake my-api")).toBe("Wake my-api");
+  expect(top("please, wake my-api")).toBe("Wake my-api");
+  expect(top("please, resume my-api")).toBe("Wake my-api");
+  expect(top("wake-my-api")).not.toBe("Wake my-api");
   expect(top("resume my-api")).toBe("Wake my-api");
   expect(top("open my-api")).toBe("my-api");
 });
@@ -134,4 +137,19 @@ test("a wake command cannot fall through to a different VM if its target is alre
   expect(searchCommands([other, renamed, wake], "wake-api")).not.toContain(wake);
   const duplicate = { ...awake, vmId: "three" };
   expect(searchCommands([other, renamed, wake, duplicate], "wake api")).toEqual([renamed, duplicate]);
+});
+
+test("partial or unknown VM names never select a wake action", () => {
+  const awake = { label: "backend", alias: "api-server", vmId: "one", keywords: "" };
+  const sleeping = { label: "api-old", vmId: "two", keywords: "" };
+  const wake = { label: "Wake api-old", vmId: "two", action: "wake", keywords: "resume" } as const;
+  const commands = [awake, sleeping, wake];
+  for (const query of ["wake api", "wake api-s", "resume api-ol", "please, wake api", "wake api-typo", "wake !!!"]) {
+    expect(searchCommands(commands, query)).not.toContain(wake);
+  }
+  expect(searchCommands(commands, "wake api-s")).toContain(awake);
+  expect(searchCommands(commands, "wake")).toContain(wake);
+  expect(searchCommands(commands, "please, wake api-old")).toEqual([wake]);
+  expect(searchCommands([{ ...wake, label: "Wake up-old" }], "wake up old")).toEqual([]);
+  expect(searchCommands([{ ...wake, label: "Wake signin" }], "wake login")).toEqual([]);
 });
