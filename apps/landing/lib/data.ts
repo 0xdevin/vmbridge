@@ -237,7 +237,7 @@ export const providers: Provider[] = [
     defaultSize: "4 vCPU, 8 GB",
     reach: "Private preview with a token header",
     safetyNet: "Pauses 60 min after start, pushed back while agents work",
-    measured: { ready: "22 s", wakeSeconds: [3, 3], browseMs: 63 },
+    measured: { ready: "23 s", wakeSeconds: [3, 3], browseMs: 82 },
   },
   {
     id: "bead",

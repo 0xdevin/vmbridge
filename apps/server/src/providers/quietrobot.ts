@@ -4,7 +4,7 @@ import { regionField, required, shape, type ProviderDefinition } from "./types.t
 
 /**
  * Quiet Robot (quietrobot.ai/sandboxes). Sleep is a pause that keeps memory, so T3 is still running after a wake. After
- * about a day asleep (an hour on the free plan) only the home folder is kept, which holds what is in /workspace, and T3 starts again.
+ * a week asleep (an hour on the free plan) only the home folder is kept, which holds what is in /workspace, and T3 starts again.
  */
 export const quietRobotProvider: ProviderDefinition = {
   id: "quietrobot",

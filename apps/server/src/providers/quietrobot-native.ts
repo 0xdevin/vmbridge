@@ -41,6 +41,11 @@ sudo -n mv ${toolsDir}.new ${toolsDir}`;
 
 /** Quiet Robot pauses a VM this long after it starts, wakes or is extended. The free plan allows no longer. */
 const sessionSeconds = 60 * 60;
+/**
+ * How long a sleeping VM keeps its memory and whole disk, where Quiet Robot's own default is a day. After that it keeps
+ * its home folder. Not longer, as until then its memory and disk count against what the plan keeps paused.
+ */
+const keepAsleepSeconds = 7 * 24 * 60 * 60;
 /** The largest part of a file one request may write. */
 const filePartBytes = 8 * 1024 * 1024;
 /** stdin up to this many bytes goes with the command, which takes 1 MB. More goes up as a file. */
@@ -507,6 +512,8 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
           if (!hosts || hosts.some((host) => !wanted.includes(host))) throw fail("Quiet Robot did not confirm the VM's limited internet access.", "provider", sandbox.id);
         }
         await call(sandbox.id, () => mountWorkspace(sandbox.id));
+        // The free plan keeps an hour and refuses more. A VM works without it, so no answer here fails the create.
+        await request("PUT", at(sandbox.id, "/keep-machine"), { json: { keepMachineSec: keepAsleepSeconds } }).catch(() => {});
         return sandboxInfo(sandbox);
       } catch (error) {
         await request("DELETE", at(sandbox.id)).catch(() => {});

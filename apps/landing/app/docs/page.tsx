@@ -646,7 +646,7 @@ npm install -g --prefix ~/.local vercel`}</Block>
                     command history.
                   </>,
                   <>
-                    <strong>Quiet Robot</strong> saves memory when a VM sleeps, so T3 keeps running through a wake. After about a day asleep (an hour
+                    <strong>Quiet Robot</strong> saves memory when a VM sleeps, so T3 keeps running through a wake. After a week asleep (an hour
                     on the free plan) it keeps only the home folder and <code>/workspace</code>, so packages installed with <code>apt</code> are gone.
                     Put those in the repository&apos;s setup script and move to a new VM if you need them back. The free plan runs one VM for 2 hours a day.
                   </>,

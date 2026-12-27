@@ -88,6 +88,13 @@ describe("Quiet Robot VMs", () => {
     const { cmd } = JSON.parse(calls.find((call) => call.path.endsWith("/exec"))!.body) as { cmd: string };
     expect(cmd).toContain("mount --bind /home/sandbox/.workspace /workspace");
     expect(cmd).toContain("/workspace/.vmbridge/npm");
+    expect(calls.at(-1)).toMatchObject({ method: "PUT", path: "/sandboxes/sbx_1/keep-machine", body: '{"keepMachineSec":604800}' });
+  });
+
+  test("a plan that keeps no VM asleep for longer still gets its VM", async () => {
+    const { calls, provider } = fakeQuietRobot((call) => commands(call) ?? (call.path.endsWith("/keep-machine") ? refused(403, "plan_limit") : { json: sandbox("running") }));
+    expect((await provider.create({ key: "vm-1", labels: {} } as never)).id).toBe("sbx_1");
+    expect(calls.some((call) => call.method === "DELETE")).toBe(false);
   });
 
   test("a VM whose /workspace could not be made is deleted", async () => {
