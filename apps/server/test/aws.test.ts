@@ -1068,6 +1068,12 @@ test("the boot script runs in bash", async () => {
   expect(await child.exited).toBe(0);
 });
 
+test("the boot script changes how the network sends only on instances VM Bridge launched", () => {
+  const script = (launched: boolean) => bootScript("ssh-ed25519 AAAA test", { idleStop: false, launched });
+  expect(script(true)).toContain("tcp_congestion_control=bbr");
+  expect(script(false)).not.toContain("tcp_congestion_control");
+});
+
 // As root, or where /workspace exists, the script would not need sudo, or would change the real folder.
 test.skipIf(process.getuid?.() === 0 || existsSync("/workspace"))("without passwordless sudo, the boot script says what to run once instead of going on", async () => {
   const home = mkdtempSync(join(tmpdir(), "vmbridge-boot-"));

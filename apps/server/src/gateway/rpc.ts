@@ -74,8 +74,8 @@ const tagged = (requestId: RequestId, error: Wire) => ({
 /** Stream values that go to many clients alike, with their text once a first client was sent one. See `frameText`. */
 const sharedValues = new WeakMap<object, string | undefined>();
 
-/** The least time between two sends of the merged shell, as on the dashboard: working agents change it many times a second. */
-export const shellEveryMs = 500;
+/** The least time between two sends of the merged shell: working agents change it many times a second. */
+export const shellEveryMs = 200;
 
 /** The shell stream's snapshot of each merged shell, one value for every client following it. */
 const shellSnapshots = new WeakMap<object, Wire>();
