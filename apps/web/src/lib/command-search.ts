@@ -32,12 +32,14 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   if (!query) return items.filter((item) => !item.action);
   const words = query.split(" ").filter((word) => !filler.test(word));
   const phrase = words.join(" ") || query;
-  // Strip leading instructions before splitting names like "my-api" or "for-work" into words.
+  // Only a leading wake verb can start a VM. After "open", even "my" or "wake" can be the whole name.
   const tokens = search.trim().toLowerCase().split(/\s+/);
   const prefix = tokens.map(literalWords);
-  const start = prefix.findIndex((word) => word && !filler.test(word));
+  const start = prefix.findIndex((word) => word && !/^(please|can|could|would|you|i)$/.test(word));
   const verb = prefix[start];
-  const command = verb ? [verb, ...tokens.slice(start + 1)].join(" ") : query;
+  const argument = tokens.slice(start + 1).join(" ");
+  const instruction = verb ? `${verb} ${argument}`.trim() : query;
+  const command = instruction.replace(/^(?:open|show(?: me)?|go to|take me to|find) /, "");
   const destination = normalize(command) || phrase;
   const actionPhrase = normalize(command.replace(/^logs? (?:for )?/, "logs for "));
 
@@ -49,11 +51,13 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
 
   // Resolve the name against all VMs before considering which ones can wake. An unavailable
   // or ambiguous target should open its details, never start another VM with a similar name.
-  const namedWake = requested.wake && start + 1 < tokens.length;
-  const wakeName = namedWake ? literalWords(command.replace(/^(?:wake up|wake|resume) /, "")) : "";
+  const namedWake = requested.wake && argument !== "";
+  const wakeName = namedWake ? literalWords(verb === "wake" ? argument.replace(/^up /, "") : argument) : "";
   if (namedWake) {
     if (!wakeName) return [];
-    const matches = items.filter((item) => item.vmId && !item.action && [item.label, item.alias, item.vmId].some((value) => value && literalWords(value) === wakeName));
+    // "wake up api" can name either "api" or "up api". Keep both interpretations until we know the target is unique.
+    const names = new Set([wakeName, literalWords(argument)]);
+    const matches = items.filter((item) => item.vmId && !item.action && [item.label, item.alias, item.vmId].some((value) => value && names.has(literalWords(value))));
     if (matches.length > 1) return matches;
     const vm = matches[0];
     if (vm) return [items.find((item) => item.action === "wake" && item.vmId === vm.vmId) ?? vm];
@@ -63,7 +67,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     if (action && !requested[action]) return 0;
     // Bare "wake" lists choices. Never use synonyms or fuzzy matching to start a VM.
     if (action === "wake") {
-      if (!namedWake) return 1;
+      if (!namedWake) return 0.96;
       return [label, alias].some((value) => value && literalWords(value) === `wake ${wakeName}`) ? 1 : 0;
     }
     const title = normalize(label);
@@ -75,7 +79,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     if (alternate === target) return 0.97;
     if (!action && title === phrase) return 0.96;
     if (title.startsWith(target)) return 0.95;
-    if (title.includes(target)) return 0.9;
+    if (title.includes(target) || (!action && title.includes(phrase))) return 0.9;
 
     // A tab, its parent and its aliases can appear in any order.
     const terms = normalize(`${label} ${alias ?? ""} ${keywords}`);

@@ -152,7 +152,7 @@ export function CommandMenu({ overview, onGo, route }: MenuProps & { route: Rout
               className="aria-disabled:opacity-50"
               onClick={() => {
                 if (create.busy) return;
-                void create.run(() => api("/vms", { body: { provider: provider.id, size: size?.id } })).then((ok) => ok && go({ view: "canvas" }));
+                void create.run(() => api("/vms", { body: { provider: provider.id, size: shownSize?.id } })).then((ok) => ok && go({ view: "canvas" }));
               }}
             >
               {action}

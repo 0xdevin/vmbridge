@@ -153,3 +153,28 @@ test("partial or unknown VM names never select a wake action", () => {
   expect(searchCommands([{ ...wake, label: "Wake up-old" }], "wake up old")).toEqual([]);
   expect(searchCommands([{ ...wake, label: "Wake signin" }], "wake login")).toEqual([]);
 });
+
+test("explicit navigation keeps the entire VM name and cannot trigger wake", () => {
+  const wake = { label: "Wake api", vmId: "one", action: "wake", keywords: "resume" } as const;
+  for (const name of ["my", "wake", "resume", "wake api", "my api"]) {
+    const vm = { label: name, vmId: "two", keywords: "" };
+    for (const prefix of ["open", "please, open", "go to", "find"]) {
+      const matches = searchCommands([wake, vm], `${prefix} ${name}`);
+      expect(matches[0]).toBe(vm);
+      expect(matches).not.toContain(wake);
+    }
+  }
+  for (const query of ["wake", "resume"]) {
+    const vm = { label: "backend", alias: query, vmId: "two", keywords: "" };
+    expect(searchCommands([wake, vm], query)).toEqual([vm, wake]);
+  }
+});
+
+test("wake up can be part of the command or the VM name", () => {
+  const api = { label: "api", vmId: "one", keywords: "" };
+  const upApi = { label: "up api", vmId: "two", keywords: "" };
+  const wake = { label: "Wake api", vmId: "one", action: "wake", keywords: "resume" } as const;
+  expect(searchCommands([wake, api, upApi], "wake up api")).toEqual([api, upApi]);
+  expect(searchCommands([wake, api], "wake up api")).toEqual([wake]);
+  expect(searchCommands([wake, api, upApi], "wake api")).toEqual([wake]);
+});
