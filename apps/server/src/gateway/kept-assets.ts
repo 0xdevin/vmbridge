@@ -41,7 +41,7 @@ export class KeptAssets {
     private readonly encryption: Encryption,
   ) {}
 
-  static key(resource: Wire) {
+  static key(resource: Wire, vmId: string | null) {
     const tag = resource._tag;
     if (typeof tag !== "string" || (!fixed.has(tag) && !changing.has(tag))) return undefined;
     // A live app document carries a proof signed for its original URL.
@@ -51,7 +51,9 @@ export class KeptAssets {
       const { hostOnly: _, ...file } = resource;
       resource = file;
     }
-    return JSON.stringify(resource, Object.keys(resource).sort());
+    const key = JSON.stringify(resource, Object.keys(resource).sort());
+    // A moved thread or a second checkout can have different bytes at the same path.
+    return fixed.has(tag) ? key : vmId ? `${vmId}:${key}` : undefined;
   }
 
   static fixed(resource: Wire) {
@@ -59,11 +61,16 @@ export class KeptAssets {
   }
 
   /** Saving a preview requests the same bytes with a download disposition. Never make a download render inline. */
-  download(resource: Wire) {
+  download(resource: Wire, vmId: string | null) {
     const { disposition, ...preview } = resource;
-    if (disposition !== "attachment" && !(resource._tag === "attachment" && !disposition && resource.fileName)) return undefined;
-    const key = KeptAssets.key(resource._tag === "attachment" ? { ...preview, disposition: "inline" } : preview);
-    return key ? this.answer(key, true) : undefined;
+    if (disposition === "attachment") {
+      const key = KeptAssets.key(preview, vmId);
+      const saved = key && this.answer(key, true);
+      if (saved) return saved;
+    } else if (disposition || !resource.fileName) return undefined;
+    if (resource._tag !== "attachment") return undefined;
+    const inline = KeptAssets.key({ ...preview, disposition: "inline" }, vmId);
+    return inline ? this.answer(inline, true) : undefined;
   }
 
   answer(key: string, download = false): Wire | undefined {
@@ -85,8 +92,20 @@ export class KeptAssets {
     this.db.run("DELETE FROM kept_images WHERE key = ?", key);
   }
 
-  keep(key: string, resource: Wire, answer: Wire, backend: Pick<Backend, "http">, threadId?: string): Promise<Wire | undefined> {
+  keep(vmId: string, resource: Wire, answer: Wire, backend: Pick<Backend, "http">, threadId?: string): Promise<Wire | undefined> {
+    const key = KeptAssets.key(resource, vmId);
+    if (!key) return Promise.resolve(undefined);
     const revision = typeof answer.fileRevision === "string" ? answer.fileRevision : null;
+    // A download and a preview can have different headers, but must agree on the revision.
+    if (!KeptAssets.fixed(resource)) {
+      const { disposition, ...preview } = resource;
+      const other = KeptAssets.key(disposition ? preview : { ...preview, disposition: "attachment" }, vmId);
+      if (other) {
+        const pending = this.fetching.get(other);
+        if (pending && (!revision || pending.revision !== revision)) this.fetching.delete(other);
+        this.db.run("DELETE FROM kept_images WHERE key = ? AND (? IS NULL OR revision IS NOT ?)", other, revision, revision);
+      }
+    }
     const kept = this.db.one<Kept>("SELECT revision FROM kept_images WHERE key = ?", key);
     if (kept && kept.revision === revision && (revision !== null || KeptAssets.fixed(resource))) return Promise.resolve(this.answer(key));
     // A changed file that is now too large or unreadable must not bring back an older version during sleep.

@@ -393,9 +393,9 @@ describe("attachments through VM Bridge", () => {
     const resource = { _tag: "media-file", threadId: threadUuid, path: "clip.mp4" };
     const pending = rpc.handle(client, { _tag: "Request", id: 1, tag: "assets.createUrl", payload: { resource } });
     await rpc.handle(client, { _tag: "Interrupt", requestId: 1 });
-    wake.resolve(vm.backend);
-    await pending;
     expect(released).toBe(true);
+    await pending;
+    wake.resolve(vm.backend);
     expect(vm.requests).toEqual([]);
     close();
   });
@@ -493,6 +493,10 @@ describe("attachments through VM Bridge", () => {
     const sheet = value(await call("projects.readFile", { cwd: "/vms/vm1/workspace/wt", relativePath: "results.csv" }));
     expect(sheet.contents).toBe("a,b\n1,2\n");
     expect(woken).toEqual([]);
+    hub.fleet.ensure = async (id) => {
+      woken.push(id);
+      return vm.backend;
+    };
     await call("assets.createUrl", { resource: { ...media, path: "/workspace/wt/missing.pdf" } });
     expect(woken).toEqual(["vm1"]);
     close();
@@ -563,6 +567,47 @@ describe("attachments through VM Bridge", () => {
       expect(file.headers.get("x-content-type-options")).toBe("nosniff");
       expect(file.headers.get("content-security-policy")).toContain("sandbox");
     }
+    expect(woken).toEqual([]);
+    close();
+  });
+
+  test("a download follows the latest preview revision and a moved thread cannot use its previous VM's file", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { call, fetch, close, store, hub, woken } = setup(backends);
+    const resource = { _tag: "media-file", threadId: threadUuid, path: "/workspace/result.mp4" };
+    const download = { ...resource, disposition: "attachment" };
+    vm.answerAssets({ fileRevision: "v1" });
+    await call("assets.createUrl", { resource: download });
+    vm.answerAssets({ fileRevision: "v2" });
+    vm.serve(() => new Response("v2", { headers: { "content-type": "video/mp4" } }));
+    await call("assets.createUrl", { resource });
+    backends.vm1 = undefined;
+    const saved = value(await call("assets.createUrl", { resource: download }));
+    expect(saved.fileRevision).toBe("v2");
+    expect(await (await fetch(String(saved.relativeUrl))).text()).toBe("v2");
+    store.setThreadVm(threadUuid, "vm2");
+    const moved = fakeVm();
+    moved.serve(() => new Response("other VM", { headers: { "content-type": "video/mp4" } }));
+    hub.fleet.ensure = async (id) => {
+      woken.push(id);
+      return moved.backend;
+    };
+    const next = value(await call("assets.createUrl", { resource }));
+    expect(woken).toEqual(["vm2"]);
+    expect(await (await fetch(String(next.relativeUrl))).text()).toBe("other VM");
+    close();
+  });
+
+  test("a saved attachment with no disposition can be downloaded while asleep", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { call, fetch, close, woken } = setup(backends);
+    const resource = { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555` };
+    await call("assets.createUrl", { resource });
+    backends.vm1 = undefined;
+    const saved = value(await call("assets.createUrl", { resource: { ...resource, disposition: "attachment" } }));
+    expect((await fetch(String(saved.relativeUrl))).headers.get("content-disposition")).toBe("attachment");
     expect(woken).toEqual([]);
     close();
   });

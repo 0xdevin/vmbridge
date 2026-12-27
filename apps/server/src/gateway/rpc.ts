@@ -1247,9 +1247,9 @@ export class Rpc {
     const vmId = attachmentId ? this.hub.attachmentVm(attachmentId) : favicon ? this.hub.routeOrNull(call.payload) : this.hub.route(call.payload);
     const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
     const file = vmId ? this.hub.assetResource(vmId, resource) : resource;
-    const key = KeptAssets.key(file);
+    const key = KeptAssets.key(file, vmId);
     if (key && (!backend || KeptAssets.fixed(resource))) {
-      const kept = this.hub.assets.answer(key) ?? this.hub.assets.download(file);
+      const kept = this.hub.assets.answer(key) ?? this.hub.assets.download(file, vmId);
       if (kept) return this.reply(call, kept);
     }
     if (favicon && !backend) {
@@ -1264,12 +1264,18 @@ export class Rpc {
     if (!backend && (!key || call.client.access?.level === "view")) throw new Error("This VM is asleep.");
     const waiting = new AbortController();
     const requestId = String(call.id);
-    const cancel = () => waiting.abort();
-    call.client.cancels.set(requestId, cancel);
+    const interrupted = Promise.withResolvers<undefined>();
     const release = this.hub.fleet.lease(vmId, { touch: !backend });
+    const cancel = () => {
+      release();
+      waiting.abort();
+      interrupted.resolve(undefined);
+    };
+    call.client.cancels.set(requestId, cancel);
     try {
-      const live = backend ?? (await this.hub.fleet.ensure(vmId, waiting.signal));
-      if (waiting.signal.aborted || !call.client.open()) return;
+      // Stop waiting immediately. Other callers can still need the same wake or transfer.
+      const live = backend ?? (await Promise.race([this.hub.fleet.ensure(vmId, waiting.signal), interrupted.promise]));
+      if (!live || waiting.signal.aborted || !call.client.open()) return;
       // A stalled T3 must not hold a VM awake indefinitely.
       const signal = AbortSignal.any([waiting.signal, AbortSignal.timeout(60_000)]);
       const pending = Promise.withResolvers<Frame>();
@@ -1288,7 +1294,7 @@ export class Rpc {
         return call.client.send({ ...(this.hub.out(exit, vmId) as Wire), requestId: call.id });
       }
       const value = this.hub.out(result.value, vmId) as Wire;
-      const asset = key ? await this.hub.assets.keep(key, resource, value, live) : undefined;
+      const asset = key ? await Promise.race([this.hub.assets.keep(vmId, file, value, live), interrupted.promise]) : undefined;
       if (!waiting.signal.aborted && call.client.open()) this.reply(call, asset ?? { ...value, relativeUrl: relayedAssetUrl(vmId, value.relativeUrl) });
     } catch (error) {
       if (!waiting.signal.aborted && call.client.open()) throw error;

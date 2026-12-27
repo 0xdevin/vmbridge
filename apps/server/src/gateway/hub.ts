@@ -2330,8 +2330,7 @@ export class Hub extends EventEmitter<HubEvents> {
       }
     }
     if (this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) return;
-    const key = KeptAssets.key(resource)!;
-    await this.assets.keep(key, resource, this.out(answer, vmId) as Wire, backend, threadId);
+    await this.assets.keep(vmId, resource, this.out(answer, vmId) as Wire, backend, threadId);
   }
 
   private rowOf(vmId: string, threadId: string): Row | undefined {
