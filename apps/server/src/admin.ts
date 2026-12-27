@@ -426,7 +426,10 @@ export class Admin {
       }
       const changed = await this.deps.network.change(id, input);
       if (changed && id === "cloudflare" && (input.token === null || input.token)) note(input.token ? "secret-changed" : "secret-removed", "Cloudflare Tunnel token");
-      return changed ? json(changed) : json({ error: "Not found." }, 404);
+      if (!changed) return json({ error: "Not found." }, 404);
+      // The overview says whether the address is temporary.
+      fleet.emit("changed");
+      return json(changed);
     }
 
     if (path === "/capy" && this.deps.capy) {
