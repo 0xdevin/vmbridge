@@ -38,7 +38,8 @@ export interface Environments {
 
 /**
  * Rewrites paths for one VM: `out` from VM to client, `in` from client to VM. Thread links in any text, such as
- * the one an agent writes for a child thread it delegated, name an environment, so they get the other side's.
+ * the one an agent writes for a child thread it delegated, and threads mentioned in a message name an environment,
+ * so they get the other side's.
  */
 export function translate(value: unknown, vmId: string, direction: Direction, projects: readonly ProjectRow[], environments?: Environments): unknown {
   // A project on several VMs has the same client root on each, mapped to that VM's own checkout.
@@ -94,6 +95,11 @@ export function translate(value: unknown, vmId: string, direction: Direction, pr
         typeof copy.environmentId === "string" && typeof copy.threadId === "string" &&
         environments?.localThread?.(copy.environmentId, copy.threadId)) {
         copy.environmentId = environments.client;
+      }
+      // A thread mentioned in a message. T3 tells the agent to read it from this environment.
+      if (from && to && copy.kind === "thread" && typeof copy.contextId === "string" && copy.environmentId === from &&
+        !(direction === "in" && environments?.elsewhere?.(String(copy.threadId)))) {
+        copy.environmentId = to;
       }
       // The run a thread is a step of.
       const runOwner = direction === "out" && key === "workflowRun" ? runVm(String(copy.environmentId)) : undefined;
