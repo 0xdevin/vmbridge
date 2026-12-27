@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { crc32, deflateSync } from "node:zlib";
 import { describe, expect, test } from "bun:test";
 import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -106,6 +107,36 @@ function setup(backends: Record<string, Backend | undefined>, capabilities?: Wir
 }
 
 const bytes = (size: number) => Uint8Array.from({ length: size }, (_, index) => index % 251);
+/** A PNG of colored blocks with some noise, stored barely compressed. */
+function screenshot() {
+  const width = 200, height = 150, row = width * 4 + 1;
+  const raw = new Uint8Array(row * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const noise = (x * 7919 + y * 104729) % 13 === 0 ? 40 : 0;
+      raw.set([(x >> 4) * 16 + noise, (y >> 4) * 20, 120 + noise, 255], y * row + 1 + x * 4);
+    }
+  }
+  return pngFile(width, height, [8, 6], raw);
+}
+function pngFile(width: number, height: number, format: [depth: number, color: number], raw: Uint8Array) {
+  const chunk = (type: string, data: Uint8Array) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const length = Buffer.alloc(4), crc = Buffer.alloc(4);
+    length.writeUInt32BE(data.byteLength);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set(format, 8);
+  return new Uint8Array(Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", header), chunk("IDAT", deflateSync(raw, { level: 0 })), chunk("IEND", new Uint8Array()),
+  ]));
+}
+/** The same PNG encoding for either format, so two images compare by their pixels. */
+const pixels = (image: Uint8Array) => new Bun.Image(image).png().bytes();
 const value = (exit: Wire) => (exit as { value: Wire }).value;
 const failure = (exit: Wire) => JSON.stringify(exit.cause);
 
@@ -359,6 +390,64 @@ describe("attachments through VM Bridge", () => {
     expect(await (await fetch(String(minted.relativeUrl))).text()).toBe("png");
     expect(value(await call("assets.createUrl", { resource }))).toMatchObject({ relativeUrl: minted.relativeUrl, sourcePath: "/vms/vm1/workspace/a.png" });
     expect(vm1.requests).toHaveLength(requests);
+    close();
+  });
+
+  test("an app drawing a screenshot gets a smaller copy with the same pixels, and a download gets the PNG", async () => {
+    const vm1 = fakeVm();
+    const { call, fetch, close } = setup({ vm1: vm1.backend });
+    // Noise in a few colors: large enough to be worth shrinking, and the pixels show whether any were lost.
+    const png = screenshot();
+    vm1.serve(() => new Response(png, { headers: { "content-type": "image/png" } }));
+    const kept = String(value(await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555` } })).relativeUrl);
+    const { attachmentId, relativeUrl } = value(await call("attachments.createUploadUrl", { type: "image", name: "image.png", mimeType: "image/png", sizeBytes: png.byteLength }));
+    await fetch(String(relativeUrl), { method: "POST", body: png });
+    const held = String(value(await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId } })).relativeUrl);
+
+    for (const url of [kept, held]) {
+      for (const drawing of <Record<string, string>[]>[
+        { accept: "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8" },
+        { accept: "image/*,*/*;q=0.8" },
+        { "user-agent": "Dalvik/2.1.0 (Linux; U; Android 16)" },
+      ]) {
+        // Over Cloudflare, the smaller copy is waited for.
+        const drawn = await fetch(url, { headers: { ...drawing, "cf-ray": "1" } });
+        const smaller = await drawn.bytes();
+        expect(drawn.headers.get("content-type")).toBe("image/webp");
+        expect(drawn.headers.get("cache-control")).toContain("immutable");
+        expect(drawn.headers.get("vary")).toBe("Accept, User-Agent, Origin");
+        const head = await fetch(url, { method: "HEAD", headers: { ...drawing, "cf-ray": "1" } });
+        expect(head.headers.get("content-type")).toBe("image/webp");
+        expect(smaller.byteLength).toBeLessThan(png.byteLength);
+        expect(await pixels(smaller)).toEqual(await pixels(png));
+      }
+      for (const saving of <Record<string, string>[]>[{ accept: "*/*" }, { accept: "text/html,image/webp,*/*;q=0.8" }, { "user-agent": "okhttp/4.12.0" }]) {
+        const saved = await fetch(url, { headers: { ...saving, "cf-ray": "1" } });
+        expect(saved.headers.get("content-type")).toBe("image/png");
+        expect(await saved.bytes()).toEqual(png);
+      }
+    }
+    // Neither can change, so the VM is asked for its image once.
+    await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555` } });
+    expect(vm1.requests.filter((request) => request.tag === "assets.createUrl")).toHaveLength(1);
+    close();
+  });
+
+  test("an animated, damaged or huge PNG is sent as it is", async () => {
+    const vm1 = fakeVm();
+    const { call, fetch, close } = setup({ vm1: vm1.backend });
+    const png = screenshot();
+    // Animated: an acTL chunk right after the 33 bytes of signature and header.
+    const animated = new Uint8Array(Buffer.concat([png.subarray(0, 33), Buffer.from([0, 0, 0, 8]), Buffer.from("acTL"), new Uint8Array(12), png.subarray(33)]));
+    // One bit per pixel, so 30 million pixels in under 4 MB.
+    const huge = pngFile(6000, 5000, [1, 0], new Uint8Array(751 * 5000));
+    for (const [index, file] of [animated, bytes(30_000), huge].entries()) {
+      vm1.serve(() => new Response(file, { headers: { "content-type": "image/png" } }));
+      const url = String(value(await call("assets.createUrl", { resource: { _tag: "tool-output-image", threadId: threadUuid, itemId: "item1", index } })).relativeUrl);
+      const drawn = await fetch(url, { headers: { accept: "image/webp,*/*", "cf-ray": "1" } });
+      expect(drawn.headers.get("content-type")).toBe("image/png");
+      expect(await drawn.bytes()).toEqual(file);
+    }
     close();
   });
 

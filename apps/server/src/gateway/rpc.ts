@@ -74,8 +74,8 @@ const tagged = (requestId: RequestId, error: Wire) => ({
 /** Stream values that go to many clients alike, with their text once a first client was sent one. See `frameText`. */
 const sharedValues = new WeakMap<object, string | undefined>();
 
-/** The least time between two sends of the merged shell, as on the dashboard: working agents change it many times a second. */
-export const shellEveryMs = 500;
+/** The least time between two sends of the merged shell: working agents change it many times a second. */
+export const shellEveryMs = 200;
 
 /** The shell stream's snapshot of each merged shell, one value for every client following it. */
 const shellSnapshots = new WeakMap<object, Wire>();
@@ -1242,13 +1242,17 @@ export class Rpc {
     const resource = (call.payload.resource ?? {}) as Wire;
     const attachmentId = resource._tag === "attachment" ? str(resource.attachmentId) : undefined;
     const held = attachmentId ? this.hub.attachments.held(attachmentId) : undefined;
-    if (held) return this.reply(call, { relativeUrl: heldAssetUrl(held), expiresAt: Date.now() + 60 * 60_000 });
+    if (held) {
+      // The app loads it next, so its smaller copy is made while the answer travels.
+      if (held.mimeType === "image/png") void this.hub.smallerImages.of(held.id, () => this.hub.attachments.file(held.id)?.body);
+      return this.reply(call, { relativeUrl: heldAssetUrl(held), expiresAt: Date.now() + 60 * 60_000 });
+    }
     const favicon = resource._tag === "project-favicon";
     // A project not on a VM yet has a favicon VM Bridge may have kept, and no VM to route to.
     const vmId = attachmentId ? this.hub.attachmentVm(attachmentId) : favicon ? this.hub.routeOrNull(call.payload) : this.hub.route(call.payload);
     const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
     const imageKey = KeptImages.key(resource);
-    const kept = !backend && imageKey ? this.hub.images.answer(imageKey) : undefined;
+    const kept = imageKey && (!backend || KeptImages.fixed(resource)) ? this.hub.images.answer(imageKey) : undefined;
     if (kept) return this.reply(call, kept);
     // The client tells this error apart: a pending upload it cannot find is one to upload again.
     if (!vmId && !favicon) return call.client.send(tagged(call.id, { _tag: "AssetAttachmentNotFoundError", resource }));

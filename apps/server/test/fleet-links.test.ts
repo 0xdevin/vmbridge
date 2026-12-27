@@ -431,6 +431,18 @@ test("a link to a thread on another VM keeps VM Bridge's ID on its way in, and a
   expect(t.hub.out({ delegatedFrom: { environmentId: "env-a", threadId: "t-a" } }, "b")).toEqual({ delegatedFrom: { environmentId: id, threadId: "t-a" } });
 });
 
+test("a mentioned thread names the T3 it is on, so the agent can read it, and VM Bridge again on its way out", () => {
+  const t = setup();
+  const id = t.settings.get("bridgeId");
+  const mention = (environmentId: string, threadId: string) => ({
+    message: { context: { version: 1, records: [{ version: 1, contextId: "thread_" + threadId, label: "Cart", kind: "thread", environmentId, threadId, title: "Cart" }] } },
+  });
+  expect(t.hub.into(mention(id, "t-a"), "a")).toEqual(mention("env-a", "t-a"));
+  expect(t.hub.into(mention(id, "t-b"), "a")).toEqual(mention(id, "t-b"));
+  expect(t.hub.into(mention("env-laptop", "t-a"), "a")).toEqual(mention("env-laptop", "t-a"));
+  expect(t.hub.out(mention("env-a", "t-a"), "a")).toEqual(mention(id, "t-a"));
+});
+
 test("a saved thread pages both ways and never past T3's limit on an answer", () => {
   const items = Array.from({ length: 30 }, (_, n) => message(n, `${n} ` + "é".repeat(9_000)));
   const projection = { visibleTurnItems: items } as unknown as Projection;

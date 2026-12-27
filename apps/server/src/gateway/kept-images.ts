@@ -2,6 +2,7 @@ import type { Sql } from "../sql.ts";
 import type { Backend } from "../vm/backend.ts";
 import { assetPrefix } from "./attachments.ts";
 import { keptIconHeaders } from "./icons.ts";
+import type { SmallerImages } from "./smaller-images.ts";
 import type { Wire } from "./types.ts";
 
 /** Stands where a VM ID goes in an asset URL, for a thread image VM Bridge keeps (see `KeptImages`). */
@@ -36,7 +37,7 @@ interface Kept {
 export class KeptImages {
   private readonly fetching = new Map<string, Promise<Wire | undefined>>();
 
-  constructor(private readonly db: Sql) {}
+  constructor(private readonly db: Sql, private readonly smaller: SmallerImages) {}
 
   /** The key a resource is kept under, or undefined for one that is not a thread's. */
   static key(resource: Wire) {
@@ -44,11 +45,18 @@ export class KeptImages {
     return JSON.stringify(resource, Object.keys(resource).sort());
   }
 
+  /** Whether a kept copy of the resource is current for good, so its VM need not be asked about it again. */
+  static fixed(resource: Wire) {
+    return !changing.has(String(resource._tag));
+  }
+
   /** What T3 answered for the resource, pointing at the kept copy. Asking counts as a use. */
   answer(key: string): Wire | undefined {
     const kept = this.db.one<Kept>("SELECT id, name, answer FROM kept_images WHERE key = ?", key);
     if (!kept) return undefined;
     this.db.run("UPDATE kept_images SET used_at = ? WHERE key = ?", Date.now(), key);
+    // The app loads it next, so its smaller copy is made while the answer travels.
+    void this.smaller.of(kept.id, () => this.file(kept.id)?.body);
     return { ...(JSON.parse(kept.answer) as Wire), relativeUrl: `${assetPrefix}${keptOwner}.${kept.id}/${kept.name}`, expiresAt: Date.now() + 60 * 60_000 };
   }
 
@@ -60,7 +68,7 @@ export class KeptImages {
   keep(key: string, resource: Wire, answer: Wire, backend: Pick<Backend, "http">): Promise<Wire | undefined> {
     const revision = typeof answer.fileRevision === "string" ? answer.fileRevision : null;
     const kept = this.db.one<Kept>("SELECT revision FROM kept_images WHERE key = ?", key);
-    if (kept && kept.revision === revision && (revision !== null || !changing.has(String(resource._tag)))) return Promise.resolve(this.answer(key));
+    if (kept && kept.revision === revision && (revision !== null || KeptImages.fixed(resource))) return Promise.resolve(this.answer(key));
     let pending = this.fetching.get(key);
     if (!pending) {
       pending = this.fetch(key, revision, answer, backend).finally(() => this.fetching.delete(key));
@@ -102,14 +110,14 @@ export class KeptImages {
     }
   }
 
-  /** A kept image as a response. The ID is a random UUID, so only a device given its URL can load it. */
-  response(id: string, head: boolean) {
+  /** A kept image's bytes and headers. The ID is a random UUID, so only a device given its URL can load it. */
+  file(id: string) {
     const kept = this.db.one<Kept>("SELECT content_type AS contentType, disposition FROM kept_images WHERE id = ?", id);
     if (!kept) return undefined;
     const chunks = this.db.all<{ data: Uint8Array<ArrayBuffer> | ArrayBuffer }>("SELECT data FROM kept_image_chunks WHERE image_id = ? ORDER BY seq", id);
     const headers = new Headers(keptIconHeaders(kept.contentType));
     if (kept.disposition) headers.set("content-disposition", kept.disposition);
-    return new Response(head ? null : new Blob(chunks.map((chunk) => chunk.data), { type: kept.contentType }), { headers });
+    return { body: new Blob(chunks.map((chunk) => chunk.data), { type: kept.contentType }), headers };
   }
 
   /** Deletes the images no device has asked for in a day. Returns how many. */
