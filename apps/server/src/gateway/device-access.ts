@@ -12,7 +12,7 @@ export const isLimited = (access: DeviceAccess) => access.level !== "full" || ac
 export class NotAllowed extends Error {}
 
 const refusedView = "This device can only view.";
-const refusedProject = "This device was not paired for that project.";
+export const refusedProject = "This device was not paired for that project.";
 const refusedRequest = "This device was not paired for this.";
 
 /** T3's scopes for a device, by which its clients hide what they may not do. VM Bridge checks each request itself. */
@@ -295,6 +295,17 @@ export class DeviceFence {
     if (rule.names) await this.checkNames(device, view, tag, asked, rule, signal);
     const { answer } = rule;
     return { payload: asked, ...(answer ? { answer: (value: unknown) => (value && typeof value === "object" ? answer(value as Wire, view) : value) } : {}) };
+  }
+
+  /** Recheck the file's current owner synchronously after a wake or other wait. */
+  canReadFile(access: DeviceAccess | undefined, file: Wire, vmId: string | null) {
+    if (!access?.projects) return true;
+    const view = this.view(access);
+    const threadIds = file._tag === "attachment" ? this.hub.attachmentThreads(String(file.attachmentId)) : [];
+    if (file._tag === "attachment" && !threadIds.length) return false;
+    if (typeof file.threadId === "string") threadIds.push(file.threadId);
+    if (threadIds.some((id) => this.hub.store.threadVm(id) !== vmId || !view.thread(id))) return false;
+    return [file.cwd, file.path, file.relativePath].every((path) => typeof path !== "string" || !path.startsWith("/") || view.path(path));
   }
 
   /** The same check for an HTTP route about one thread. */

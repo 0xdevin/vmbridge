@@ -218,7 +218,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly cleanupRetries = new Map<string, ReturnType<typeof setTimeout>>();
   /** One transfer at a time per VM. Large files must not block saving the rest of its transcripts. */
   private readonly savingFiles = new Map<string, Promise<void>>();
-  private readonly pendingFileStamps = new Map<string, string>();
+  private readonly pendingFileStamps = new Map<string, { backend: Backend; stamp: string }>();
   private readonly stopFileSaves = new AbortController();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /**
@@ -2283,7 +2283,7 @@ export class Hub extends EventEmitter<HubEvents> {
       const key = this.assets.previewKey({ cwd, relativePath: path }, projectId);
       if (key) this.assets.linkPreview(vmId, key, threadId);
     }
-    this.pendingFileStamps.set(pending, stamp);
+    this.pendingFileStamps.set(pending, { backend, stamp });
     const previous = this.savingFiles.get(vmId) ?? Promise.resolve();
     const deadline = Date.now() + 60_000;
     const saving = previous.then(async () => {
@@ -2291,12 +2291,17 @@ export class Hub extends EventEmitter<HubEvents> {
       // Automatic sleep can be due the moment the agent finishes. Don't reset the idle clock for a download.
       const release = this.fleet.lease(vmId, { touch: false });
       try {
+        let retry = false;
         for (const resource of files) {
           if (this.stopFileSaves.signal.aborted || Date.now() >= deadline || this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) return;
-          // A missing file cannot prevent the others being kept.
-          await this.keepReplyFile(backend, vmId, threadId, cwd, projectId, resource).catch(() => {});
+          try {
+            await this.keepReplyFile(backend, vmId, threadId, cwd, projectId, resource);
+          } catch (error) {
+            // Continue with the other files. A transport failure can recover on the next save pass.
+            if (!(error instanceof T3Rejected)) retry = true;
+          }
         }
-        if (!this.stopFileSaves.signal.aborted && this.fleet.backend(vmId) === backend) {
+        if (!retry && !this.stopFileSaves.signal.aborted && this.fleet.backend(vmId) === backend) {
           this.store.db.run("UPDATE projections SET stamp = ? WHERE thread_id = ? AND vm_id = ? AND stamp = ?", stamp, threadId, vmId, pending);
         }
       } finally {
@@ -2424,7 +2429,8 @@ export class Hub extends EventEmitter<HubEvents> {
     const queue = threadsOf(shell)
       .filter((row) => {
         const saved = stamps.get(row.id);
-        const stamp = saved && (this.pendingFileStamps.get(saved) ?? saved);
+        const pending = saved ? this.pendingFileStamps.get(saved) : undefined;
+        const stamp = pending?.backend === backend ? pending.stamp : saved;
         return this.store.threadVm(row.id) === vmId && stamp !== threadStamp(row);
       })
       .sort((a, b) => Number(stamps.has(a.id)) - Number(stamps.has(b.id)));

@@ -11,7 +11,7 @@ import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
 import { reportActivity } from "./client-activity.ts";
 import type { Clones } from "./clones.ts";
-import { DeviceFence, isLimited, NotAllowed } from "./device-access.ts";
+import { DeviceFence, isLimited, NotAllowed, refusedProject } from "./device-access.ts";
 import { Diagnostics } from "./diagnostics.ts";
 import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
@@ -1246,6 +1246,10 @@ export class Rpc {
     // A project not on a VM yet has a favicon VM Bridge may have kept, and no VM to route to.
     const vmId = attachmentId ? this.hub.attachmentVm(attachmentId) : favicon ? this.hub.routeOrNull(call.payload) : this.hub.route(call.payload);
     const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
+    const checkAccess = () => {
+      if (!this.fence.canReadFile(call.client.access, resource, vmId)) throw new NotAllowed(refusedProject);
+    };
+    checkAccess();
     const file = vmId ? this.hub.assetResource(vmId, resource) : resource;
     const key = KeptAssets.key(file, vmId);
     if (key && (!backend || KeptAssets.fixed(resource))) {
@@ -1278,6 +1282,7 @@ export class Rpc {
       // Stop waiting immediately. Other callers can still need the same wake or transfer.
       const live = backend ?? (await Promise.race([this.hub.fleet.ensure(vmId, waiting.signal), interrupted.promise]));
       if (!live || waiting.signal.aborted || !call.client.open()) return;
+      checkAccess();
       // A stalled T3 must not hold a VM awake indefinitely.
       const signal = AbortSignal.any([waiting.signal, AbortSignal.timeout(60_000)]);
       const pending = Promise.withResolvers<Frame>();
@@ -1290,13 +1295,16 @@ export class Rpc {
       };
       signal.addEventListener("abort", abort, { once: true });
       const exit = await pending.promise.finally(() => signal.removeEventListener("abort", abort));
+      checkAccess();
       const result = exit.exit as Wire | undefined;
       if (result?._tag !== "Success") {
         if (key && !KeptAssets.fixed(resource)) this.hub.assets.forget(key);
         return call.client.send({ ...(this.hub.out(exit, vmId) as Wire), requestId: call.id });
       }
       const value = this.hub.out(result.value, vmId) as Wire;
-      const asset = key ? await Promise.race([this.hub.assets.keep(vmId, file, value, live), interrupted.promise]) : undefined;
+      // A failed background copy must not prevent using T3's live signed link.
+      const asset = key ? await Promise.race([this.hub.assets.keep(vmId, file, value, live).catch(() => undefined), interrupted.promise]) : undefined;
+      checkAccess();
       if (!waiting.signal.aborted && call.client.open()) this.reply(call, asset ?? { ...value, relativeUrl: relayedAssetUrl(vmId, value.relativeUrl) });
     } catch (error) {
       if (!waiting.signal.aborted && call.client.open()) throw error;
@@ -1929,6 +1937,8 @@ export class Rpc {
     const { vmId } = routed;
     check();
 
+    const canRead = () => tag !== "projects.readFile" || this.fence.canReadFile(client.access, payload, vmId);
+    if (!canRead()) throw new NotAllowed(refusedProject);
     // Capture the authorized checkout before the read. A worktree can change projects while the VM answers.
     const preview = tag === "projects.readFile" ? this.hub.readPreview(vmId, payload, routed.payload) : undefined;
     const awake = Boolean(this.hub.fleet.backend(vmId));
@@ -1958,6 +1968,7 @@ export class Rpc {
       check();
       const backend = await this.hub.fleet.ensure(vmId, launching || preview ? signal : undefined);
       check();
+      if (!canRead()) throw new NotAllowed(refusedProject);
       const refused = refusal(tag, payload, this.hub.nativeConfig(vmId));
       if (refused) throw new Error(refused);
       progress("Preparing the workspace");
@@ -1975,11 +1986,13 @@ export class Rpc {
       const started = performance.now();
       stop = backend.request(tag, outgoing, (frame) => {
         if (done) return;
-        client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
+        const allowed = canRead();
+        if (allowed) client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
         if (frame._tag !== "Exit") return;
         done = true;
         release();
         client.cancels.delete(String(call.id));
+        if (!allowed) return client.send(tagged(call.id, notAllowed(new NotAllowed(refusedProject), client.access)));
         const exit = frame.exit as Wire | undefined;
         const ok = exit?._tag === "Success";
         if (preview) this.hub.assets.keepPreview(vmId, preview.key, ok ? (exit.value as Wire) : undefined);

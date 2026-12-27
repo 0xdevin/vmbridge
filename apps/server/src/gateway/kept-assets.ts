@@ -12,6 +12,7 @@ export const keptOwner = "kept";
 const downloadPrefix = "download.";
 // The original image route accepts only [\w.-] in a token. Even on rollback, it cannot serve a document by bare ID.
 const filePrefix = "file:";
+const documentSuffix = ":file";
 const keepMs = 24 * 60 * 60_000;
 const maxImageBytes = 10 * 1024 * 1024;
 /** Durable Object SQL takes at most 2 MB in one value. */
@@ -82,9 +83,9 @@ export class KeptAssets {
   }
 
   answer(key: string, download = false): Wire | undefined {
-    const kept = this.db.one<Kept>("SELECT id, name, answer, content_type AS contentType FROM kept_images WHERE key = ?", key);
+    const kept = this.db.one<Kept>("SELECT id, name, answer, content_type AS contentType FROM kept_images WHERE key IN (?, ?)", key, key + documentSuffix);
     if (!kept) return undefined;
-    this.db.run("UPDATE kept_images SET used_at = ? WHERE key = ?", Date.now(), key);
+    this.db.run("UPDATE kept_images SET used_at = ? WHERE id = ?", Date.now(), kept.id);
     // Only PNGs need a smaller copy. In particular, minting a video URL must not read the video back into memory.
     if (!download && kept.contentType === "image/png") void this.smaller.of(kept.id, () => this.bytes(kept.id, kept.contentType));
     const expiresAt = Date.now() + 60 * 60_000;
@@ -121,7 +122,7 @@ export class KeptAssets {
       const other = KeptAssets.key(disposition ? preview : { ...preview, disposition: "attachment" }, vmId);
       if (other) this.forget(other, revision);
     }
-    const kept = this.db.one<Kept>("SELECT revision FROM kept_images WHERE key = ?", key);
+    const kept = this.db.one<Kept>("SELECT revision FROM kept_images WHERE key IN (?, ?)", key, key + documentSuffix);
     if (kept && kept.revision === revision && (revision !== null || KeptAssets.fixed(resource))) {
       if (threadId) this.associate(key, threadId);
       return this.answer(key);
@@ -144,44 +145,40 @@ export class KeptAssets {
 
   /** A device can start an attachment download before the reply identifies its thread. */
   private associate(key: string, threadId: string) {
-    this.db.run("UPDATE kept_images SET thread_id = ? WHERE key = ? AND thread_id IS NULL", threadId, key);
+    this.db.run("UPDATE kept_images SET thread_id = ? WHERE key IN (?, ?) AND thread_id IS NULL", threadId, key, key + documentSuffix);
   }
 
   private async fetch(key: string, revision: string | null, answer: Wire, backend: Pick<Backend, "http">, current: () => boolean, threadId?: string) {
     const relativeUrl = typeof answer.relativeUrl === "string" ? answer.relativeUrl : "";
     const name = t3AssetUrl.exec(relativeUrl)?.[1];
     if (!name || new URL(relativeUrl, "http://vm").pathname !== relativeUrl) return undefined;
-    try {
-      const response = await backend.http(relativeUrl, { signal: AbortSignal.any([this.stopping, AbortSignal.timeout(60_000)]) });
-      const type = response.headers.get("content-type") || "application/octet-stream";
-      const mime = type.split(";")[0]!.trim().toLowerCase();
-      const image = mime.startsWith("image/");
-      const file = await readFile(response, image ? maxImageBytes : maxUploadBytes);
-      if (this.stopping.aborted || !file || !current()) return undefined;
-      const { relativeUrl: _, expiresAt: __, ...rest } = answer;
-      const id = (image ? "" : filePrefix) + crypto.randomUUID();
-      this.db.transaction(() => {
-        this.db.run(
-          "INSERT INTO kept_images (key, id, name, content_type, disposition, revision, answer, used_at, size_bytes, policy, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          key,
-          id,
-          name,
-          image ? mime : type,
-          response.headers.get("content-disposition"),
-          revision,
-          JSON.stringify(rest),
-          Date.now(),
-          file.size,
-          response.headers.get("content-security-policy"),
-          threadId ?? null,
-        );
-        file.chunks.forEach((chunk, seq) => this.db.run("INSERT INTO kept_image_chunks (image_id, seq, data) VALUES (?, ?, ?)", id, seq, chunk));
-      });
-      return this.answer(key);
-    } catch {
-      // A file we cannot keep still has its original signed URL.
-      return undefined;
-    }
+    const response = await backend.http(relativeUrl, { signal: AbortSignal.any([this.stopping, AbortSignal.timeout(60_000)]) });
+    const type = response.headers.get("content-type") || "application/octet-stream";
+    const mime = type.split(";")[0]!.trim().toLowerCase();
+    const image = mime.startsWith("image/");
+    const file = await readFile(response, image ? maxImageBytes : maxUploadBytes);
+    if (this.stopping.aborted || !file || !current()) return undefined;
+    const { relativeUrl: _, expiresAt: __, ...rest } = answer;
+    const id = (image ? "" : filePrefix) + crypto.randomUUID();
+    this.db.transaction(() => {
+      this.db.run(
+        "INSERT INTO kept_images (key, id, name, content_type, disposition, revision, answer, used_at, size_bytes, policy, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        // On rollback the image-only reader must miss fixed documents and ask the live VM.
+        !image && key.startsWith("{") ? key + documentSuffix : key,
+        id,
+        name,
+        image ? mime : type,
+        response.headers.get("content-disposition"),
+        revision,
+        JSON.stringify(rest),
+        Date.now(),
+        file.size,
+        response.headers.get("content-security-policy"),
+        threadId ?? null,
+      );
+      file.chunks.forEach((chunk, seq) => this.db.run("INSERT INTO kept_image_chunks (image_id, seq, data) VALUES (?, ?, ?)", id, seq, chunk));
+    });
+    return this.answer(key);
   }
 
   private bytes(id: string, type: string, start = 0, end = maxUploadBytes) {
@@ -317,6 +314,8 @@ async function readFile(response: Response, max: number) {
   const length = response.headers.get("content-length");
   if (response.status !== 200 || response.headers.has("content-range") || Number(length) > max) {
     await response.body?.cancel();
+    if (response.status >= 500 || [206, 408, 429].includes(response.status) || (response.status === 200 && response.headers.has("content-range")))
+      throw new Error("The asset transfer did not complete.");
     return undefined;
   }
   const chunks: Uint8Array[] = [];
@@ -335,7 +334,7 @@ async function readFile(response: Response, max: number) {
       }
     }
   }
-  if (length !== null && Number(length) !== size) return undefined;
+  if (length !== null && Number(length) !== size) throw new Error("The asset transfer ended early.");
   if (size % chunkBytes) chunks[chunks.length - 1] = chunks.at(-1)!.subarray(0, size % chunkBytes);
   return { size, chunks };
 }

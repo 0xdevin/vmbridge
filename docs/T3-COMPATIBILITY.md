@@ -298,7 +298,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `attachments.createUploadUrl` | Compatible | VM Bridge takes the upload and hands it to the VM with the message that sends it. |
 | `attachments.delete` | Compatible | |
-| `assets.createUrl` | Partial | Saves attachments and linked local files when a reply finishes, even with no viewers. Serves saved files, held uploads and project icons during sleep. A request or retry for a missing thread or workspace file wakes its VM unless the device is view-only. An authorized request for a live MCP app document can also wake the VM. |
+| `assets.createUrl` | Partial | Saves attachments and eligible local file links when a reply finishes, even with no viewers. Serves saved files, held uploads and project icons during sleep. A request or retry for a missing thread or workspace file wakes its VM unless the device is view-only. An authorized request for a live MCP app document can also wake the VM. |
 | `assets.persistChatAttachments` | Compatible | Persists inline images on the owner or holds them under native IDs for up to 24 hours until a message assigns them to a VM. |
 | `secrets.answerRequest` | Compatible | A sleeping VM's run has ended, so it answers `agent_stopped`, as T3 does. |
 | `agentFeedback.answerRequest` | Compatible | Wakes. |

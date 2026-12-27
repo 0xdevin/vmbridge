@@ -891,6 +891,69 @@ describe("attachments through VM Bridge", () => {
     close();
   });
 
+  test("a failed download retries on the next save pass without retrying oversized files forever", async () => {
+    const vm = fakeVm();
+    const { hub, close } = setup({ vm1: vm.backend });
+    const thread = { id: threadUuid, worktreePath: "/workspace/wt" };
+    const projection = { thread, messages: [{ role: "assistant", text: "[Movie](movie.mp4) [Large](large.mp4)" }] };
+    vm.backend.json = async <T>() => ({ projection }) as T;
+    const invoke = vm.backend.call.bind(vm.backend);
+    vm.backend.call = async <T>(tag: string, input: unknown) => {
+      if (tag !== "assets.createUrl") return invoke<T>(tag, input);
+      const path = (input as { resource: Wire }).resource.path;
+      return { relativeUrl: "/api/assets/token/" + String(path).split("/").at(-1), fileRevision: "1" } as T;
+    };
+    let movies = 0;
+    let large = 0;
+    vm.backend.http = async (path) => {
+      if (path.endsWith("large.mp4")) {
+        large++;
+        return new Response(null, { headers: { "content-length": "100000000" } });
+      }
+      if (++movies === 1) throw new Error("connection reset");
+      if (movies === 2) return new Response(null, { status: 503 });
+      return new Response("movie", { headers: { "content-type": "video/mp4" } });
+    };
+    await hub.fleet.onConnect("vm1", vm.backend);
+    vm.report({ kind: "snapshot", snapshot: { projects: [], threads: [thread] } });
+    await Bun.sleep(0);
+    expect(movies).toBe(1);
+    expect(hub.hasSavedReply(threadUuid)).toBe(false);
+    await hub.saveBeforeSleep("vm1");
+    expect(movies).toBe(2);
+    expect(hub.hasSavedReply(threadUuid)).toBe(false);
+    await hub.saveBeforeSleep("vm1");
+    expect(movies).toBe(3);
+    expect(hub.hasSavedReply(threadUuid)).toBe(true);
+    await hub.saveBeforeSleep("vm1");
+    expect(large).toBe(3);
+    close();
+  });
+
+  test("a restricted device cannot read a file if a thread changes projects during wake", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { hub, call, client, close } = setup(backends);
+    await hub.fleet.onConnect("vm1", vm.backend);
+    const thread = { id: threadUuid, projectId: "old", worktreePath: "/workspace/wt" };
+    vm.report({ kind: "snapshot", snapshot: { projects: [], threads: [thread] } });
+    backends.vm1 = undefined;
+    let wakes = 0;
+    hub.fleet.ensure = async () => {
+      wakes++;
+      backends.vm1 = vm.backend;
+      vm.report({ kind: "thread.updated", thread: { ...thread, projectId: "new" }, location: "active" });
+      return vm.backend;
+    };
+    const reader = { ...client, access: { level: "full" as const, projects: ["old"] } };
+    const resource = { _tag: "media-file", threadId: threadUuid, path: "result.mp4" };
+    const result = await call("assets.createUrl", { resource }, reader);
+    expect(wakes).toBe(1);
+    expect(failure(result)).toContain("EnvironmentAuthorizationError");
+    expect(vm.requests.some(({ tag }) => tag === "assets.createUrl")).toBe(false);
+    close();
+  });
+
   test("an interrupted save retries on reconnect even if the thread did not change", async () => {
     const vm = fakeVm();
     const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
@@ -908,14 +971,18 @@ describe("attachments through VM Bridge", () => {
     const snapshot = { kind: "snapshot", snapshot: { projects: [], threads: [thread] } };
     vm.report(snapshot);
     await started.promise;
-    backends.vm1 = undefined;
-    transfer.reject(new Error("VM disconnected"));
+    // The replacement connection reports the same thread before the first transfer fails.
+    const next = fakeVm();
+    next.backend.json = vm.backend.json;
+    next.serve(() => new Response("movie", { headers: { "content-type": "video/mp4" } }));
+    backends.vm1 = next.backend;
+    await hub.fleet.onConnect("vm1", next.backend);
+    next.report(snapshot);
     await Bun.sleep(0);
-    expect(hub.hasSavedReply(threadUuid)).toBe(false);
-    vm.backend.http = async () => new Response("movie", { headers: { "content-type": "video/mp4" } });
-    backends.vm1 = vm.backend;
-    vm.report(snapshot);
-    await hub.saveBeforeSleep("vm1");
+    const saving = hub.saveBeforeSleep("vm1");
+    transfer.reject(new Error("VM disconnected"));
+    await saving;
+    expect(next.assets).toHaveLength(1);
     expect(hub.hasSavedReply(threadUuid)).toBe(true);
     close();
   });
