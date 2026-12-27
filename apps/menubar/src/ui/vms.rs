@@ -1,4 +1,5 @@
 use rune::{Cursor, El, Tx, col, row, spacer};
+use rune_kit::ScrollBar;
 use serde_json::json;
 use ureq::http::Method;
 
@@ -274,7 +275,9 @@ pub fn details(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
     let sessions = if sessions.is_empty() { kit::empty("No sessions") } else { col().gap(6.0).children(sessions) };
     body = body.child(kit::section("Sessions", None, sessions));
 
-    col().grow(1.0).min_h(0.0).child(head).child(super::scroller("vm", body)).child(actions(state, overview, vm))
+    // Mostly things to read, with little to move the focus to: it takes the focus itself, and Up and Down scroll it.
+    let page = super::scroller("vm", body).focusable(true).label(&*vm.name).focus_ring(2.0, -2.0, kit::primary().alpha(0.5));
+    col().shrink().min_h(0.0).child(head).child(page.scroll_bar_styled(kit::scroll_bar())).child(actions(state, overview, vm))
 }
 
 fn facts(vm: &Vm, now: i64) -> El {
