@@ -235,15 +235,17 @@ function homeChoices({ overview, onGo, change }: ChoiceProps): Choice[] {
     },
     ...vms.flatMap(({ vm, title }) => {
       const icon = <ProviderLogo id={vm.provider} className="size-5 rounded" />;
-      const keywords = [vm.id, vm.name, vm.providerLabel, ...[...vm.sessions, ...vm.openCodeSessions].map((session) => session.title)].join(" ");
+      const alias = title === vm.name ? undefined : vm.name;
+      const keywords = [vm.id, vm.providerLabel, ...[...vm.sessions, ...vm.openCodeSessions].map((session) => session.title)].join(" ");
       const open = () => onGo({ view: "canvas", vm: vm.id });
       const status = vmStatus(vm, Date.now()).label;
       const choices: Choice[] = [
-        { id: `vm:${vm.id}`, label: title, keywords, icon, hint: status, onSelect: open },
+        { id: `vm:${vm.id}`, label: title, alias, keywords, icon, hint: status, onSelect: open },
         {
           id: `logs:${vm.id}`,
           action: "logs",
           label: `Logs for ${title}`,
+          alias: alias && `Logs for ${alias}`,
           keywords,
           icon,
           hint: title === vm.name ? vm.providerLabel : vm.name,
@@ -255,8 +257,9 @@ function homeChoices({ overview, onGo, change }: ChoiceProps): Choice[] {
           id: `wake:${vm.id}`,
           action: "wake",
           label: `Wake ${title}`,
+          alias: alias && `Wake ${alias}`,
           // A session mentioning another VM must not make this one a wake target.
-          keywords: `resume ${vm.name} ${vm.id}`,
+          keywords: `resume ${vm.id}`,
           icon,
           hint: status,
           onSelect: () => {

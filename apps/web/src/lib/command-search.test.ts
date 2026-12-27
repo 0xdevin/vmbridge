@@ -75,3 +75,19 @@ test("logs for a named VM beat logs for a session that mentions it", () => {
   expect(searchCommands(commands, "logs api-server")[0]).toBe(commands[1]!);
   expect(searchCommands([...commands, ...menu], "show logs")[0]?.label).toBe("Logs");
 });
+
+test("an exact VM name beats a shared prefix even when the menu shows a repository title", () => {
+  const commands = [
+    { label: "vm-abc123-old", keywords: "" },
+    { label: "backend", alias: "vm-abc123", keywords: "" },
+    { label: "Wake vm-abc123-old", action: "wake", keywords: "resume" },
+    { label: "Wake backend", alias: "Wake vm-abc123", action: "wake", keywords: "resume" },
+    { label: "Logs for vm-abc123-old", action: "logs", keywords: "" },
+    { label: "Logs for backend", alias: "Logs for vm-abc123", action: "logs", keywords: "" },
+  ] satisfies Searchable[];
+  const top = (query: string) => searchCommands(commands, query)[0]?.label;
+  expect(top("vm-abc123")).toBe("backend");
+  expect(top("wake vm-abc123")).toBe("Wake backend");
+  expect(top("resume vm-abc123")).toBe("Wake backend");
+  expect(top("logs vm-abc123")).toBe("Logs for backend");
+});

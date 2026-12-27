@@ -2,6 +2,8 @@ import { defaultFilter } from "cmdk";
 
 export interface Searchable {
   label: string;
+  /** The same command using the VM's own name when its title is a repository. */
+  alias?: string;
   keywords: string;
   /** Only show these shortcuts when the query asks for that action. */
   action?: "wake" | "logs" | "new";
@@ -25,6 +27,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   if (!query) return items.filter((item) => !item.action);
   const words = query.split(" ").filter((word) => !filler.test(word));
   const phrase = words.join(" ") || query;
+  const actionQuery = query.replace(/^resume\b/, "wake").replace(/^logs? (?:for )?/, "logs for ");
 
   const requested = {
     wake: words[0] === "wake" || words[0] === "resume",
@@ -32,10 +35,12 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     new: words.some((word) => /^(new|create|launch|provision)$/.test(word)),
   };
 
-  function score({ label, keywords, action }: T) {
+  function score({ label, alias, keywords, action }: T) {
     if (action && !requested[action]) return 0;
     const title = normalize(label);
-    if (title === query) return 1;
+    const exact = action ? actionQuery : query;
+    if (title === exact) return 1;
+    if (alias && normalize(alias) === exact) return 0.99;
     // "Show logs" opens Logs. "Logs api-server" prefers "Logs for api-server".
     if (
       title === phrase ||
@@ -50,7 +55,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     if (title.includes(phrase)) return 0.9;
 
     // A tab, its parent and its aliases can appear in any order.
-    const terms = normalize(`${label} ${keywords}`);
+    const terms = normalize(`${label} ${alias ?? ""} ${keywords}`);
     if (words.length && words.every((word) => terms.includes(word))) return 0.8;
 
     // An unfamiliar harness name should still find the sign-in page.
