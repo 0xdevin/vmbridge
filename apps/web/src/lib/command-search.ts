@@ -26,8 +26,17 @@ function normalize(text: string) {
 
 const filler = /^(go|open|show|find|take|where|how|do|can|i|me|my|to|the|a|an|please|in|on|for)$/;
 
-function matchesVm({ vmId, action, label, alias }: Searchable, names: Set<string>) {
-  return vmId && !action && [label, alias, vmId].some((value) => value && names.has(literalWords(value)));
+function vmNames({ vmId, action, label, alias }: Searchable) {
+  if (!vmId || action) return [];
+  return alias ? [label, alias, vmId] : [label, vmId];
+}
+
+function ranked<T>(items: T[], score: (item: T) => number) {
+  return items
+    .map((item) => ({ item, score: score(item) }))
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.item);
 }
 
 /** Rank visible names above synonyms. Keep the original order (including VM priority) within a tie. */
@@ -37,14 +46,16 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   const words = query.split(" ").filter((word) => !filler.test(word));
   const phrase = words.join(" ") || query;
   // Only a leading wake verb can start a VM. After "open", even "my" or "wake" can be the whole name.
-  const tokens = search.trim().toLowerCase().split(/\s+/);
+  const input = search.trim().toLowerCase();
+  const tokens = input.split(/\s+/);
   const prefix = tokens.map(literalWords);
   const start = prefix.findIndex((word) => word && !/^(please|can|could|would|you|i)$/.test(word));
   const verb = prefix[start];
   const argument = tokens.slice(start + 1).join(" ");
   const instruction = verb ? `${verb} ${argument}`.trim() : query;
   const command = instruction.replace(/^(?:open|show(?: me)?|go to|take me to|find) /, "");
-  const exactNames = new Set([literalWords(search), literalWords(command)]);
+  const fullName = literalWords(input);
+  const parsedName = literalWords(command);
   const destination = normalize(command) || phrase;
   const actionPhrase = normalize(command.replace(/^logs? (?:for )?/, "logs for "));
 
@@ -54,25 +65,41 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     new: words.some((word) => /^(new|create|launch|provision)$/.test(word)),
   };
 
+  // A literal name like "open-api" wins over the parsed "api". Also preserve abbreviated
+  // lookups such as "wake api" for "wake-api-server" before considering a wake shortcut.
+  function navigationScore(item: T) {
+    const names = vmNames(item);
+    if (!names.length) return 0;
+    if (names.some((name) => name.toLowerCase() === input)) return 4;
+    const values = names.map(literalWords);
+    if (values.includes(fullName)) return 3;
+    if (values.includes(parsedName)) return 2;
+    if (!requested.wake) return 0;
+    const fuzzy = Math.max(...values.map((name) => defaultFilter(name, fullName)));
+    return fuzzy >= 0.08 ? 1 + fuzzy : 0;
+  }
+
   // Resolve the name against all VMs before considering which ones can wake. An unavailable
   // or ambiguous target should open its details, never start another VM with a similar name.
   const namedWake = requested.wake && argument !== "";
   const wakeName = namedWake ? literalWords(verb === "wake" ? argument.replace(/^up /, "") : argument) : "";
   if (namedWake) {
-    // A VM can itself be named "wake api". Typing its name should only open its details.
-    const exact = items.filter((item) => matchesVm(item, exactNames));
-    if (exact.length) return exact;
-    if (!wakeName) return [];
+    const navigation = ranked(items, navigationScore);
+    if (!wakeName || (navigation[0] && navigationScore(navigation[0]) >= 2)) return navigation;
     // "wake up api" can name either "api" or "up api". Keep both interpretations until we know the target is unique.
     const names = new Set([wakeName, literalWords(argument)]);
-    const matches = items.filter((item) => matchesVm(item, names));
-    if (matches.length > 1) return matches;
+    const matches = items.filter((item) => vmNames(item).some((name) => names.has(literalWords(name))));
     const vm = matches[0];
-    if (vm) return [items.find((item) => item.action === "wake" && item.vmId === vm.vmId) ?? vm];
+    if (vm && matches.length === 1) {
+      const wake = items.find((item) => item.action === "wake" && item.vmId === vm.vmId);
+      if (wake) return [...navigation, wake];
+    }
+    if (vm || navigation.length) return [...new Set([...navigation, ...matches])];
   }
 
   function score(item: T) {
-    if (matchesVm(item, exactNames)) return 2;
+    const priority = navigationScore(item);
+    if (priority) return priority;
     const { label, alias, keywords, action, vmId } = item;
     if (action && !requested[action]) return 0;
     // Bare "wake" lists choices. Never use synonyms or fuzzy matching to start a VM.
@@ -103,9 +130,5 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     return fuzzy >= 0.08 ? fuzzy * 0.6 : 0;
   }
 
-  return items
-    .map((item) => ({ item, score: score(item) }))
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .map((entry) => entry.item);
+  return ranked(items, score);
 }

@@ -200,3 +200,26 @@ test("explicit navigation to a VM outranks a competing logs shortcut", () => {
   expect(searchCommands([logs, vm], "logs api")).toContain(logs);
   expect(searchCommands([logs], "open logs api")[0]).toBe(logs);
 });
+
+test("the literal VM name wins over a name found by stripping a navigation prefix", () => {
+  const api = { label: "api", vmId: "one", keywords: "" };
+  for (const name of ["open-api", "show-api", "find-api", "open api", "go to api", "please open api"]) {
+    const vm = { label: name, vmId: "two", keywords: "" };
+    const repo = { ...vm, label: "backend", alias: name };
+    expect(searchCommands([api, vm], name)[0]).toBe(vm);
+    expect(searchCommands([api, repo], name)[0]).toBe(repo);
+  }
+});
+
+test("an abbreviated lookup keeps matching VM names ahead of a competing wake", () => {
+  const api = { label: "api", vmId: "one", keywords: "" };
+  const wake = { label: "Wake api", vmId: "one", action: "wake", keywords: "resume" } as const;
+  for (const verb of ["wake", "resume"]) {
+    const vm = { label: `${verb}-api-server`, vmId: "two", keywords: "" };
+    const repo = { ...vm, label: "backend", alias: vm.label };
+    expect(searchCommands([api, wake, vm], verb)[0]).toBe(vm);
+    expect(searchCommands([api, wake, vm], `${verb} api`)).toEqual([vm, wake]);
+    expect(searchCommands([api, wake, repo], `${verb} api`)).toEqual([repo, wake]);
+    expect(searchCommands([api, wake], `${verb} api`)).toEqual([wake]);
+  }
+});

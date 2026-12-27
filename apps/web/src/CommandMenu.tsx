@@ -20,7 +20,7 @@ const isMac = /Mac|iPhone|iPad/.test(navigator.userAgent);
 const hint = "shrink-0 tracking-normal group-data-selected/command-item:text-muted-foreground";
 const arrow = <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={1.75} />;
 
-type Step = "home" | "providers" | { provider: ProviderId; size?: VmSize };
+type Step = "home" | "providers" | { provider: ProviderId; size?: VmSize } | { wake: string };
 type MenuProps = { overview: Overview; onGo: (place: Place) => void };
 
 /** Track visits from the sidebar and VM details too. Never store search text or actions. */
@@ -78,9 +78,11 @@ export function CommandMenu({ overview, onGo, route }: MenuProps & { route: Rout
     setStep(next);
   };
   // Resolve choices against the latest overview, even if setup changed while the menu was open.
-  const provider = typeof step === "object" ? overview.providers.find((entry) => entry.id === step.provider && entry.setup.state !== "building") : undefined;
+  const waking = typeof step === "object" && "wake" in step;
+  const selection = typeof step === "object" && "provider" in step ? step : undefined;
+  const provider = selection && overview.providers.find((entry) => entry.id === selection.provider && entry.setup.state !== "building");
   const sized = provider && hasSizes(provider);
-  const size = sized && typeof step === "object" ? provider.sizes.find((entry) => entry.id === step.size) : undefined;
+  const size = sized ? provider.sizes.find((entry) => entry.id === selection.size) : undefined;
   const confirm = provider && (!sized || size !== undefined);
   const shownSize = size ?? (provider && !provider.existingMachines && !provider.autoSize ? provider.sizes[0] : undefined);
   const back = () => {
@@ -110,7 +112,7 @@ export function CommandMenu({ overview, onGo, route }: MenuProps & { route: Rout
           if (!create.busy) back();
         }}
         onKeyDownCapture={(event) => {
-          // Holding Enter must never advance through the choices and create a VM.
+          // Holding Enter must never advance through a confirmation.
           if (event.key === "Enter" && event.repeat) event.preventDefault();
           if (step === "home" || event.key !== "Backspace" || event.nativeEvent.isComposing || create.busy) return;
           if (event.target instanceof HTMLInputElement && event.target.value) return;
@@ -118,13 +120,13 @@ export function CommandMenu({ overview, onGo, route }: MenuProps & { route: Rout
           back();
         }}
       >
-        <DialogTitle className="sr-only">{confirm ? action : prompt}</DialogTitle>
+        <DialogTitle className="sr-only">{waking ? "Wake VM" : confirm ? action : prompt}</DialogTitle>
         {step !== "home" && (
           <div className="flex items-center gap-2 px-2 pt-2 text-sm">
             <Button variant="ghost" size="icon-sm" aria-label="Back" disabled={create.busy} onClick={back}>
               <HugeiconsIcon icon={ArrowLeft01Icon} strokeWidth={1.75} />
             </Button>
-            New VM
+            {waking ? "Wake VM" : "New VM"}
             {provider && (
               <>
                 <span className="text-muted-foreground">/</span>
@@ -134,7 +136,9 @@ export function CommandMenu({ overview, onGo, route }: MenuProps & { route: Rout
             )}
           </div>
         )}
-        {confirm ? (
+        {waking ? (
+          <WakeConfirmation overview={overview} vmId={step.wake} onGo={go} />
+        ) : confirm ? (
           <div className="flex flex-col gap-3 overflow-y-auto p-4">
             {shownSize && (
               <div className="flex flex-wrap items-center gap-x-2">
@@ -163,6 +167,41 @@ export function CommandMenu({ overview, onGo, route }: MenuProps & { route: Rout
         )}
       </DialogContent>
     </Dialog>
+  );
+}
+
+function WakeConfirmation({ overview, vmId, onGo }: MenuProps & { vmId: string }) {
+  const vm = overview.vms.find((entry) => entry.id === vmId);
+  if (!vm || !canWake(vm)) {
+    return (
+      <p role="status" className="p-4 text-sm">
+        This VM is no longer available to wake.
+      </p>
+    );
+  }
+  const title = vmTitle(vm, overview.projects);
+  const wake = () => {
+    onGo({ view: "canvas", vm: vm.id });
+    void sendEach("wake", [vm]).then(([failure]) => {
+      if (failure) toast.error(`Could not wake ${vm.name}`, { description: failure.reason, position: "top-center" });
+    });
+  };
+  return (
+    <div className="flex flex-col gap-3 overflow-y-auto p-4">
+      <div className="flex items-center gap-2">
+        <ProviderLogo id={vm.provider} className="size-5 shrink-0 rounded" />
+        <div className="min-w-0 wrap-anywhere">
+          <div className="font-medium">{title}</div>
+          <div className="text-sm text-muted-foreground">
+            {vm.providerLabel} · {title !== vm.name && `${vm.name} · `}
+            {vm.id}
+          </div>
+        </div>
+      </div>
+      <Button autoFocus onClick={wake}>
+        Wake VM
+      </Button>
+    </div>
   );
 }
 
@@ -262,12 +301,7 @@ function homeChoices({ overview, onGo, change }: ChoiceProps): Choice[] {
           keywords: `resume ${vm.id}`,
           icon,
           hint: status,
-          onSelect: () => {
-            open();
-            void sendEach("wake", [vm]).then(([failure]) => {
-              if (failure) toast.error(`Could not wake ${title}`, { description: failure.reason, position: "top-center" });
-            });
-          },
+          onSelect: () => change({ wake: vm.id }),
         });
       }
       return choices;
