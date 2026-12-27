@@ -4,6 +4,7 @@ import { describe, expect, setSystemTime, test } from "bun:test";
 import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
+import { bridgeAssetUrl } from "../src/gateway/attachments.ts";
 import { T3Gateway } from "../src/gateway/http.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
@@ -742,10 +743,29 @@ describe("attachments through VM Bridge", () => {
     close();
   });
 
+  test("a view-only subscriber replaying events cannot schedule file transfers", async () => {
+    const vm = fakeVm();
+    const { hub, client, rpc, close } = setup({ vm1: vm.backend });
+    const viewer = { ...client, access: { level: "view" as const, projects: null } };
+    let refreshes = 0;
+    hub.refreshProjectionSoon = () => { refreshes++; };
+    let replayed = false;
+    vm.backend.request = (_tag, _input, receive) => {
+      replayed = true;
+      receive({ _tag: "Chunk", values: [{ kind: "event", sequence: 2 }] });
+      return () => {};
+    };
+    hub.sawLive(viewer.clientId, "vm1", threadUuid, 1);
+    await rpc.handle(viewer, { _tag: "Request", id: 1, tag: "orchestration.subscribeThread", payload: { threadId: threadUuid, afterSequence: 1 } });
+    expect(replayed).toBe(true);
+    expect(refreshes).toBe(0);
+    close();
+  });
+
   test("expired and altered video links fail but a new link works while asleep", async () => {
     const vm = fakeVm();
     const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
-    const { call, fetch, close, woken } = setup(backends);
+    const { call, fetch, close, woken, store } = setup(backends);
     const resource = { _tag: "media-file", threadId: threadUuid, path: "clip.mp4" };
     vm.serve(() => new Response("movie", { headers: { "content-type": "video/mp4" } }));
     const first = value(await call("assets.createUrl", { resource }));
@@ -756,6 +776,9 @@ describe("attachments through VM Bridge", () => {
       expect((await fetch(url)).status).toBe(404);
       expect((await fetch(url.replace(String(first.expiresAt), String(Date.now() + 1000)))).status).toBe(404);
       expect((await fetch(url.replace(/\.\d+\.[a-f0-9]+\//, "/"))).status).toBe(404);
+      // The old gateway treats every routable row ID as a permanent image link after a rollback.
+      const saved = store.db.one<{ id: string }>("SELECT id FROM kept_images")!;
+      expect(bridgeAssetUrl.test(`/api/assets/kept.${saved.id}/movie.mp4`)).toBe(false);
       const fresh = value(await call("assets.createUrl", { resource }));
       expect(await (await fetch(String(fresh.relativeUrl))).text()).toBe("movie");
       expect(woken).toEqual([]);
@@ -816,6 +839,84 @@ describe("attachments through VM Bridge", () => {
     expect(woken).toEqual(["vm1", "vm1"]);
     expect(value(await call("projects.readFile", { ...input, relativePath: "data.csv" })).relativePath).toBe("data.csv");
     expect(woken).toEqual(["vm1", "vm1", "vm1"]);
+    close();
+  });
+
+  test("a missing text link from a moved thread cannot wake the former checkout", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { hub, store, call, woken, close } = setup(backends);
+    store.insertProject({ id: "app", url: "https://github.com/acme/app.git", branch: "main", title: "App", createdAt: 0 });
+    store.addProjectVm("app", "vm1");
+    store.setCheckout("app", "vm1", "/workspace/app");
+    const thread = { id: threadUuid, projectId: "app", worktreePath: "/workspace/app" };
+    const projection = { thread, messages: [{ role: "assistant", text: "[Notes](notes.txt)" }] };
+    vm.backend.json = async <T>() => ({ projection }) as T;
+    await hub.fleet.onConnect("vm1", vm.backend);
+    vm.report({ kind: "snapshot", snapshot: { projects: [], threads: [thread] } });
+    await hub.saveBeforeSleep("vm1");
+    hub.assets.sweep(Date.now() + 25 * 60 * 60_000);
+    const input = { cwd: "/projects/app/app", relativePath: "notes.txt" };
+    expect(hub.readPreview("vm1", input, { ...input, cwd: "/workspace/app" })?.linked).toBe(true);
+    vm.report({ kind: "thread.updated", thread: { ...thread, projectId: "other", worktreePath: "/workspace/other" }, location: "active" });
+    backends.vm1 = undefined;
+    expect(failure(await call("projects.readFile", input))).toContain("asleep");
+    expect(woken).toEqual([]);
+    close();
+  });
+
+  test("an authorized live app can wake a sleeping VM even when its thread has saved files", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { hub, call, client, woken, close } = setup(backends);
+    await call("assets.createUrl", { resource: { _tag: "media-file", threadId: threadUuid, path: "clip.mp4" } });
+    expect(hub.hasSavedReply(threadUuid)).toBe(true);
+    backends.vm1 = undefined;
+    hub.fleet.ensure = async (id) => {
+      woken.push(id);
+      return vm.backend;
+    };
+    const resource = {
+      _tag: "attachment",
+      attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555`,
+      renderIntent: "mcp-app",
+      disposition: "inline",
+      mimeType: "text/html",
+    };
+    const viewer = { ...client, access: { level: "view" as const, projects: null } };
+    expect(failure(await call("assets.createUrl", { resource }, viewer))).toContain("asleep");
+    expect(woken).toEqual([]);
+    expect(value(await call("assets.createUrl", { resource }))?.relativeUrl).toContain("/vm1.");
+    expect(woken).toEqual(["vm1"]);
+    close();
+  });
+
+  test("an interrupted save retries on reconnect even if the thread did not change", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { hub, close } = setup(backends);
+    const thread = { id: threadUuid, worktreePath: "/workspace/wt" };
+    const projection = { thread, messages: [{ role: "assistant", text: "[Movie](movie.mp4)" }] };
+    vm.backend.json = async <T>() => ({ projection }) as T;
+    const started = Promise.withResolvers<void>();
+    const transfer = Promise.withResolvers<Response>();
+    vm.backend.http = () => {
+      started.resolve();
+      return transfer.promise;
+    };
+    await hub.fleet.onConnect("vm1", vm.backend);
+    const snapshot = { kind: "snapshot", snapshot: { projects: [], threads: [thread] } };
+    vm.report(snapshot);
+    await started.promise;
+    backends.vm1 = undefined;
+    transfer.reject(new Error("VM disconnected"));
+    await Bun.sleep(0);
+    expect(hub.hasSavedReply(threadUuid)).toBe(false);
+    vm.backend.http = async () => new Response("movie", { headers: { "content-type": "video/mp4" } });
+    backends.vm1 = vm.backend;
+    vm.report(snapshot);
+    await hub.saveBeforeSleep("vm1");
+    expect(hub.hasSavedReply(threadUuid)).toBe(true);
     close();
   });
 

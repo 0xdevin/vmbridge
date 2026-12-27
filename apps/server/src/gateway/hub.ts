@@ -218,6 +218,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly cleanupRetries = new Map<string, ReturnType<typeof setTimeout>>();
   /** One transfer at a time per VM. Large files must not block saving the rest of its transcripts. */
   private readonly savingFiles = new Map<string, Promise<void>>();
+  private readonly pendingFileStamps = new Map<string, string>();
   private readonly stopFileSaves = new AbortController();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /**
@@ -2260,17 +2261,21 @@ export class Hub extends EventEmitter<HubEvents> {
   cacheProjection(threadId: string, vmId: string, projection: unknown, row?: Row) {
     const value = projection as Projection | null;
     if (value?.thread?.id !== threadId || this.store.threadVm(threadId) !== vmId) return;
-    const stamp = row ? threadStamp(row) : null;
-    if (!this.store.saveProjection(threadId, vmId, value.updatedAt ?? null, stamp, value)) return;
-    // A device reading a transcript must not start transfers or delay sleep. Only saves triggered by the VM do that.
-    if (!row) return;
+    // A device reading a transcript must not start transfers or delay sleep.
+    if (!row) {
+      this.store.saveProjection(threadId, vmId, value.updatedAt ?? null, null, value);
+      return;
+    }
     const backend = this.fleet.backend(vmId);
-    if (!backend || isWorking(row) || isWorking(value.thread)) return;
     const cwd = this.threadRoot(vmId, row) ?? this.threadRoot(vmId, value.thread) ?? undefined;
     const projectId = str(row.projectId);
-    if (value.thread.projectId && value.thread.projectId !== projectId) return;
-    const files = replyFiles(value, threadId, cwd, str(row.latestRunId));
-    if (!files.length) return;
+    const completed = !isWorking(row) && !isWorking(value.thread) && (!value.thread.projectId || value.thread.projectId === projectId);
+    const files = completed ? replyFiles(value, threadId, cwd, str(row.latestRunId)) : [];
+    // Commit the real stamp only after the queue finishes. A restart loses the in-memory token and retries the save.
+    const stamp = threadStamp(row);
+    const pending = files.length ? crypto.randomUUID() : undefined;
+    if (!this.store.saveProjection(threadId, vmId, value.updatedAt ?? null, pending ?? stamp, value)) return;
+    if (!backend || !pending) return;
     // Register links before starting transfers. A timeout or a failed URL must not strand the text viewer.
     for (const file of files) {
       const path = str(file.path);
@@ -2278,6 +2283,7 @@ export class Hub extends EventEmitter<HubEvents> {
       const key = this.assets.previewKey({ cwd, relativePath: path }, projectId);
       if (key) this.assets.linkPreview(vmId, key, threadId);
     }
+    this.pendingFileStamps.set(pending, stamp);
     const previous = this.savingFiles.get(vmId) ?? Promise.resolve();
     const deadline = Date.now() + 60_000;
     const saving = previous.then(async () => {
@@ -2286,14 +2292,18 @@ export class Hub extends EventEmitter<HubEvents> {
       const release = this.fleet.lease(vmId, { touch: false });
       try {
         for (const resource of files) {
-          if (this.stopFileSaves.signal.aborted || Date.now() >= deadline || this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) break;
+          if (this.stopFileSaves.signal.aborted || Date.now() >= deadline || this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) return;
           // A missing file cannot prevent the others being kept.
           await this.keepReplyFile(backend, vmId, threadId, cwd, projectId, resource).catch(() => {});
+        }
+        if (!this.stopFileSaves.signal.aborted && this.fleet.backend(vmId) === backend) {
+          this.store.db.run("UPDATE projections SET stamp = ? WHERE thread_id = ? AND vm_id = ? AND stamp = ?", stamp, threadId, vmId, pending);
         }
       } finally {
         release();
       }
     }).finally(() => {
+      this.pendingFileStamps.delete(pending);
       if (this.savingFiles.get(vmId) === saving) this.savingFiles.delete(vmId);
     });
     this.savingFiles.set(vmId, saving);
@@ -2332,7 +2342,10 @@ export class Hub extends EventEmitter<HubEvents> {
     const projectId = checkout?.project.id
       ?? str(this.vmThreads(vmId).find((row) => row.worktreePath === native.cwd)?.projectId)
       ?? this.shells.get(vmId)?.projects?.find((row) => row.workspaceRoot === native.cwd)?.id;
-    return this.assets.previewRequest(vmId, native, projectId);
+    return this.assets.previewRequest(vmId, native, projectId, (threadId) => {
+      const row = this.vmThreads(vmId).find((thread) => thread.id === threadId);
+      return !!row && this.store.threadVm(threadId) === vmId && str(row.projectId) === projectId && this.threadRoot(vmId, row) === native.cwd;
+    });
   }
 
   private async keepReplyFile(backend: Backend, vmId: string, threadId: string, cwd: string | undefined, projectId: string | undefined, resource: Wire) {
@@ -2409,7 +2422,11 @@ export class Hub extends EventEmitter<HubEvents> {
   private async saveThreads(vmId: string, backend: Backend, shell: Shell, budgetMs: number) {
     const stamps = this.store.projectionStamps(vmId);
     const queue = threadsOf(shell)
-      .filter((row) => this.store.threadVm(row.id) === vmId && stamps.get(row.id) !== threadStamp(row))
+      .filter((row) => {
+        const saved = stamps.get(row.id);
+        const stamp = saved && (this.pendingFileStamps.get(saved) ?? saved);
+        return this.store.threadVm(row.id) === vmId && stamp !== threadStamp(row);
+      })
       .sort((a, b) => Number(stamps.has(a.id)) - Number(stamps.has(b.id)));
     const deadline = Date.now() + budgetMs;
     const next = async (): Promise<void> => {
@@ -2418,7 +2435,7 @@ export class Hub extends EventEmitter<HubEvents> {
       await this.saveThread(backend, vmId, row, AbortSignal.timeout(Math.max(deadline - Date.now(), 1))).catch(() => {});
       return next();
     };
-    // A completed transcript may already have its stamp while its files are still coming in.
+    // Include transfers already running before this pass started.
     const saved = Promise.all([next(), next(), next()]).then(() => this.savingFiles.get(vmId));
     await Promise.race([saved, sleep(budgetMs)]);
   }

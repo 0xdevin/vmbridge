@@ -1033,7 +1033,7 @@ export class Rpc {
         if (frame._tag === "Exit" && this.hub.store.vm(vmId)?.state !== "ready") return;
         for (const item of (frame.values ?? []) as Wire[]) {
           if (item.kind === "snapshot" && whole) this.hub.cacheProjection(threadId, vmId, item.projection);
-          else if (item.kind === "event") this.hub.refreshProjectionSoon(vmId, threadId);
+          else if (item.kind === "event" && call.client.access?.level !== "view") this.hub.refreshProjectionSoon(vmId, threadId);
           const sequence = item.kind === "snapshot" ? item.snapshotSequence : item.kind === "event" ? item.sequence : undefined;
           if (typeof sequence !== "number") continue;
           after = Math.max(after ?? sequence, sequence);
@@ -1261,7 +1261,9 @@ export class Rpc {
     }
     // A pending upload the client cannot find is one to upload again.
     if (!vmId) return call.client.send(tagged(call.id, { _tag: "AssetAttachmentNotFoundError", resource }));
-    if (!backend && (!key || call.client.access?.level === "view")) throw new Error("This VM is asleep.");
+    // Live app documents need a fresh proof from T3 even when the rest of the reply was saved.
+    const liveApp = attachmentId && resource.renderIntent === "mcp-app";
+    if (!backend && ((!key && !liveApp) || call.client.access?.level === "view")) throw new Error("This VM is asleep.");
     const waiting = new AbortController();
     const requestId = String(call.id);
     const interrupted = Promise.withResolvers<undefined>();

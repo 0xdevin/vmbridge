@@ -7152,7 +7152,9 @@ describe("stopping VM Bridge", () => {
         return transfer.promise;
       };
       const thread = { id: "t1", status: "idle" };
-      hub.cacheProjection("t1", vm.id, { thread, messages: [{ role: "assistant", text: "[Movie](/workspace/movie.mp4)" }] }, thread);
+      const projection = { thread, messages: [{ role: "assistant", text: "[Movie](/workspace/movie.mp4)" }] };
+      t3.state.thread = async () => Response.json({ projection });
+      hub.cacheProjection("t1", vm.id, projection, thread);
       await started.promise;
       expect(fleet.leased(vm.id)).toBe(true);
       const stopping = hub.sleepIdle(1_000);
@@ -7160,6 +7162,7 @@ describe("stopping VM Bridge", () => {
       await stopping;
       expect(events).toEqual(["create", "wake", "sleep"]);
       expect(hub.hasSavedReply("t1")).toBe(!stalled);
+      expect(store.projectionStamps(vm.id).get("t1") === threadStamp(thread)).toBe(!stalled);
       expect(fleet.leased(vm.id)).toBe(false);
     });
   }

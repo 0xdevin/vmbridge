@@ -10,6 +10,8 @@ import { str, type Wire } from "./types.ts";
 /** Stands where a VM ID goes in an asset URL. The random ID after it names one immutable copy. */
 export const keptOwner = "kept";
 const downloadPrefix = "download.";
+// The original image route accepts only [\w.-] in a token. Even on rollback, it cannot serve a document by bare ID.
+const filePrefix = "file:";
 const keepMs = 24 * 60 * 60_000;
 const maxImageBytes = 10 * 1024 * 1024;
 /** Durable Object SQL takes at most 2 MB in one value. */
@@ -86,7 +88,8 @@ export class KeptAssets {
     // Only PNGs need a smaller copy. In particular, minting a video URL must not read the video back into memory.
     if (!download && kept.contentType === "image/png") void this.smaller.of(kept.id, () => this.bytes(kept.id, kept.contentType));
     const expiresAt = Date.now() + 60 * 60_000;
-    let token = download ? downloadPrefix + kept.id : kept.id;
+    const publicId = kept.id.startsWith(filePrefix) ? kept.id.slice(filePrefix.length) : kept.id;
+    let token = download ? downloadPrefix + publicId : publicId;
     // Existing image URLs are immutable. Other files get short-lived links independent of the saved copy.
     if (!kept.contentType.startsWith("image/")) {
       const payload = `${token}.${expiresAt}`;
@@ -156,7 +159,7 @@ export class KeptAssets {
       const file = await readFile(response, image ? maxImageBytes : maxUploadBytes);
       if (this.stopping.aborted || !file || !current()) return undefined;
       const { relativeUrl: _, expiresAt: __, ...rest } = answer;
-      const id = crypto.randomUUID();
+      const id = (image ? "" : filePrefix) + crypto.randomUUID();
       this.db.transaction(() => {
         this.db.run(
           "INSERT INTO kept_images (key, id, name, content_type, disposition, revision, answer, used_at, size_bytes, policy, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -199,8 +202,8 @@ export class KeptAssets {
   /** Read only the chunks a player needs. HEAD and unsatisfiable ranges need no bytes at all. */
   file(token: string, request: Request) {
     const download = token.startsWith(downloadPrefix);
-    const [id, expiry, signature, extra] = (download ? token.slice(downloadPrefix.length) : token).split(".");
-    if (!id || extra !== undefined) return undefined;
+    const [publicId, expiry, signature, extra] = (download ? token.slice(downloadPrefix.length) : token).split(".");
+    if (!publicId || extra !== undefined) return undefined;
     const now = Date.now();
     if (expiry !== undefined) {
       if (!(Number(expiry) > now) || !signature || !/^[a-f0-9]{64}$/.test(signature)) return undefined;
@@ -208,6 +211,7 @@ export class KeptAssets {
       const expected = this.encryption.fingerprint("kept:" + payload);
       if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return undefined;
     }
+    const id = expiry === undefined ? publicId : filePrefix + publicId;
     const kept = this.db.one<Kept>(
       `SELECT content_type AS contentType, disposition, policy,
         COALESCE(size_bytes, (SELECT SUM(length(data)) FROM kept_image_chunks WHERE image_id = kept_images.id), 0) AS size
@@ -259,10 +263,11 @@ export class KeptAssets {
   }
 
   /** A spreadsheet read can populate the cache. Only a link in a saved reply justifies starting a VM. */
-  previewRequest(vmId: string, input: Wire, projectId: string | undefined) {
+  previewRequest(vmId: string, input: Wire, projectId: string | undefined, ownsLink: (threadId: string) => boolean) {
     const key = this.previewKey(input, projectId);
     if (!key) return;
-    const linked = !!this.db.one("SELECT 1 FROM linked_previews WHERE vm_id = ? AND key = ? LIMIT 1", vmId, key);
+    const links = this.db.all<{ threadId: string }>("SELECT thread_id AS threadId FROM linked_previews WHERE vm_id = ? AND key = ?", vmId, key);
+    const linked = links.some(({ threadId }) => ownsLink(threadId));
     if (!linked && !/\.[ct]sv$/i.test(String(input.relativePath)) && !this.db.one("SELECT 1 FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key)) return;
     return { key, linked };
   }
