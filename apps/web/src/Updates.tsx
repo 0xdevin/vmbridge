@@ -10,7 +10,9 @@ import { api, loopback } from "./api.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { Section } from "./Page.tsx";
 
-const installOnMac = "curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh && ~/.local/bin/vmbridge menubar";
+// The folder install.sh puts it in, which may not be on the PATH yet.
+const installOnMac =
+  'curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh && "${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}/vmbridge" menubar';
 
 export function Updates({ overview }: { overview: Overview }) {
   return (

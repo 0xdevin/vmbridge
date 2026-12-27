@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rune::{AppHandle, Image, ImageCache, TextEdit, Tx, Waker, login_item};
 use rune_notify::{Notification, Permission};
@@ -27,7 +28,7 @@ const TOAST_MS: i64 = 4_000;
 const WOKE_MS: i64 = 3_000;
 /// How long a notice stays at the top of the panel when nothing newer replaces it.
 const NOTICE_MS: i64 = 30 * 60_000;
-const UPDATE_RETRY_MS: i64 = 30 * 60_000;
+const UPDATE_RETRY: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -52,7 +53,7 @@ pub enum Status {
 
 pub struct Server {
     /// Its own, as the same address can be removed and added again while an answer is still on its way.
-    id: u64,
+    pub id: u64,
     pub origin: String,
     pub status: Status,
     pub overview: Option<Overview>,
@@ -201,7 +202,7 @@ pub struct State {
     pub came: Came,
     /// How far the list of VMs is scrolled, to come back to from a VM opened there. Nothing for one opened elsewhere.
     pub list_at: Option<f32>,
-    /// The VM of a clicked notification, to open once the server's next overview has it.
+    /// What a clicked notification was about, to show with the server's next overview.
     awaited: Option<String>,
     /// The form that adds a server is open.
     pub adding: bool,
@@ -220,8 +221,8 @@ pub struct State {
     pub pairing: Option<PairingUrl>,
     pub permission: Permission,
     asked: bool,
-    /// When the app may next be asked to update itself, so a failure is not tried again on every change.
-    next_update: i64,
+    /// The app updates itself, or waits to try again after a failure.
+    updating: bool,
     pub opens_at_login: bool,
     /// Whether the panel shows.
     pub open: bool,
@@ -261,7 +262,7 @@ impl State {
             pairing: None,
             permission: Permission::NotDetermined,
             asked: false,
-            next_update: 0,
+            updating: false,
             opens_at_login: false,
             open: false,
             room: crate::ui::SIZE.1,
@@ -302,7 +303,7 @@ impl State {
         self.servers[index].link = Some(link);
     }
 
-    fn receive(&mut self, id: u64, event: Event, tx: &mut Tx) {
+    pub fn receive(&mut self, id: u64, event: Event, tx: &mut Tx) {
         let Some(index) = self.servers.iter().position(|server| server.id == id) else { return };
         let shown = index == self.current;
         if self.servers[index].leaving {
@@ -337,6 +338,7 @@ impl State {
                 if shown {
                     self.signing_in = false;
                 }
+                self.update_app();
             }
             Event::Online => {
                 server.status = Status::Online;
@@ -362,15 +364,16 @@ impl State {
                     server.notices.retain(|(_, notice)| notice.tag != UPDATE);
                 }
                 server.overview = Some(*overview);
-                self.update_app(index);
+                self.update_app();
                 for notice in news {
                     self.notify(index, &notice);
                 }
-                if shown
-                    && let Some(vm) = self.awaited.take()
-                    && self.overview().is_some_and(|overview| overview.vm(&vm).is_some())
-                {
-                    self.show_vm(vm);
+                if shown && let Some(about) = self.awaited.take() {
+                    if about == UPDATE {
+                        tx.scroll_key_to("vm-bridge", 0.0);
+                    } else if self.overview().is_some_and(|overview| overview.vm(&about).is_some()) {
+                        self.show_vm(about);
+                    }
                 }
             }
             Event::Log(log) => server.log = log,
@@ -391,21 +394,37 @@ impl State {
     }
 
     /// Brings this app up to date once a VM Bridge on another machine runs a newer release than before.
-    fn update_app(&mut self, index: usize) {
+    fn update_app(&mut self) {
         let Some(app) = self.app.clone() else { return };
-        let Some(overview) = &self.servers[index].overview else { return };
-        let version = overview.bridge.version.clone();
-        // One on this Mac updates the app together with itself.
-        let here = self.servers.iter().any(|server| server.local() && server.status == Status::Online);
-        if here || now_ms() < self.next_update || !updater::newer(&version, self.saved.up_to_date_with().as_deref()) {
+        let Some(version) = self.app_update() else { return };
+        if std::mem::replace(&mut self.updating, true) {
             return;
         }
-        self.next_update = now_ms() + UPDATE_RETRY_MS;
         std::thread::spawn(move || {
-            if updater::run(&version) {
-                app.update(move |state, _| state.saved.set_up_to_date_with(&version));
+            let updated = updater::run(&version);
+            if !updated {
+                std::thread::sleep(UPDATE_RETRY);
             }
+            app.update(move |state, _| {
+                state.updating = false;
+                if updated {
+                    state.saved.set_up_to_date_with(&version);
+                } else {
+                    state.update_app();
+                }
+            });
         });
+    }
+
+    /// The release to bring this app up to. None while a VM Bridge on this Mac runs, or may: it updates the app with itself.
+    fn app_update(&self) -> Option<String> {
+        if self.servers.iter().any(|server| server.local() && matches!(server.status, Status::Connecting | Status::Online)) {
+            return None;
+        }
+        let have = self.saved.up_to_date_with();
+        let mut versions =
+            self.servers.iter().filter(|server| !server.local()).filter_map(|server| Some(&server.overview.as_ref()?.bridge.version));
+        versions.find(|version| updater::newer(version, have.as_deref())).cloned()
     }
 
     /// Whether VM Bridge leaves its notifications on this Mac to this app. Turned off here they stay off, but while macOS
@@ -539,11 +558,13 @@ impl State {
             self.show_server(index);
             if vm == UPDATE {
                 self.show_tab(Tab::Settings);
+            }
+            if vm == UPDATE && self.overview().is_some() {
                 tx.scroll_key_to("vm-bridge", 0.0);
             } else if self.overview().is_some_and(|overview| overview.vm(vm).is_some()) {
                 self.show_vm(vm.to_owned());
             } else {
-                // The click may have started the app, which knows no VMs yet.
+                // The click may have started the app, which has nothing to show yet.
                 self.awaited = Some(vm.to_owned());
             }
         }
@@ -876,6 +897,21 @@ mod tests {
         let loopback = |origin: &str| Server::new(origin.into()).loopback();
         assert!(loopback(LOCAL) && loopback("http://127.0.0.1:4000") && loopback("http://localhost:4000"));
         assert!(!loopback("https://vm.example.com") && !loopback("http://192.168.1.4:3774"));
+    }
+
+    #[test]
+    fn the_app_follows_another_machine_only_while_no_vm_bridge_runs_here() {
+        let mut state = State::new(None);
+        let overview = |version: &str| serde_json::from_value(json!({ "bridge": { "version": version } })).unwrap();
+        state.servers.push(Server::new("https://vm.example.com".into()));
+        state.servers[0].overview = overview("3.0.0");
+        state.servers[1].overview = overview("2.0.0");
+        for (status, update) in [(Status::Connecting, None), (Status::Online, None), (Status::Offline(String::new()), Some("2.0.0"))] {
+            state.servers[0].status = status;
+            assert_eq!(state.app_update().as_deref(), update);
+        }
+        state.saved.set_up_to_date_with("2.0.0");
+        assert_eq!(state.app_update(), None);
     }
 
     #[test]

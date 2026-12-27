@@ -1,8 +1,9 @@
-import { constants, copyFileSync, existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { constants, copyFileSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { childEnv, compiled, databasePath, dataDir, inspectDatabase, isNewer, latestVersion, noRoomForCopy, openDatabase, Settings, version } from "@vmbridge/server";
 import { updateMenubar } from "./menubar.ts";
-import { alive, isVmBridge, localUrl, restartSignal, runningPid, stopProcess } from "./process.ts";
+import { localUrl, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { downloadRelease } from "./release.ts";
 import { service } from "./service.ts";
 import { clearStartError, previousPath, reasonOf, startError, startLimitMs, undoUpdate } from "./undo.ts";
@@ -137,9 +138,10 @@ export async function installProgram(release: string, next = downloadedPath(rele
   const target = installed();
   try {
     await oneAtATime(target, async () => {
-      // Another update can have finished since this one started. Its program must not become the one to go back to.
+      // Another update can have finished since this one started, or since the download. Its program must not become the one
+      // to go back to, nor be replaced by an older one.
       const current = reported(target);
-      if (current !== version) throw new Error(`VM Bridge was just updated to ${current}.`);
+      if (current !== version || !isNewer(release, current)) throw new Error(`VM Bridge was just updated to ${current}.`);
       try {
         // A copy, so `vmbridge` is never missing. It costs no space where the disk can share it, as on macOS.
         copyFileSync(target, previousPath(target), constants.COPYFILE_FICLONE);
@@ -161,17 +163,18 @@ export async function installProgram(release: string, next = downloadedPath(rele
  * and there is only one program to go back to.
  */
 export async function oneAtATime(program: string, run: () => Promise<void>) {
-  const lock = `${program}.updating`;
-  const pid = existsSync(lock) ? Number(readFileSync(lock, "utf8")) : 0;
-  if (pid > 0 && alive(pid) && isVmBridge(pid)) throw new Error("Another update is running.");
-  // Left by one that was killed.
-  rmSync(lock, { force: true });
-  // Fails when another one takes it in between.
-  writeFileSync(lock, String(process.pid), { flag: "wx" });
+  // SQLite locks the file through the system, which lets go when this process ends in any way. The empty file stays, as
+  // another update could lock it just before it was removed.
+  const lock = new Database(`${program}.updating`, { create: true });
   try {
+    try {
+      lock.run("BEGIN EXCLUSIVE");
+    } catch (error) {
+      throw error instanceof Error && "code" in error && error.code === "SQLITE_BUSY" ? new Error("Another update is running.") : error;
+    }
     await run();
   } finally {
-    rmSync(lock, { force: true });
+    lock.close();
   }
 }
 

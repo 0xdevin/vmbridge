@@ -127,13 +127,21 @@ test("a copy made while the old version still ran does not go back, since that v
 });
 
 test("a second update does not start while one runs, and one that was killed does not block the next", async () => {
-  await oneAtATime(program, async () => {
-    await expect(oneAtATime(program, async () => {})).rejects.toThrow("Another update is running.");
-  });
-  // This process id is higher than any system gives out.
-  writeFileSync(`${program}.updating`, "99999999");
-  let ran = false;
-  await oneAtATime(program, async () => void (ran = true));
-  expect(ran).toBe(true);
-  expect(existsSync(`${program}.updating`)).toBe(false);
+  const script = `
+    const { oneAtATime } = await import(${JSON.stringify(join(import.meta.dir, "../src/update.ts"))});
+    await oneAtATime(${JSON.stringify(program)}, async () => { console.log("holds it"); await Bun.sleep(60_000); });
+  `;
+  const other = Bun.spawn(["bun", "-e", script], { stdout: "pipe", stderr: "inherit" });
+  let ran = 0;
+  const run = () => oneAtATime(program, async () => void ran++);
+  try {
+    await other.stdout.getReader().read();
+    await expect(run()).rejects.toThrow("Another update is running.");
+  } finally {
+    other.kill("SIGKILL");
+    await other.exited;
+  }
+  await run();
+  await run();
+  expect(ran).toBe(2);
 });
