@@ -9,6 +9,7 @@ mod saved;
 #[cfg(debug_assertions)]
 mod scenes;
 mod state;
+mod t3;
 mod ui;
 
 use std::sync::atomic::{AtomicI64, Ordering};

@@ -1246,6 +1246,7 @@ dependencies = [
  "libc",
  "rune",
  "rune-notify",
+ "rune-objc",
  "serde",
  "serde_json",
  "ureq",

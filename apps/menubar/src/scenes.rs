@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::format::now_ms;
-use crate::model::Notice;
+use crate::model::{Notice, PairingUrl};
 use crate::state::{Confirm, Menu, Server, State, Status, Tab};
 
 type Scene = (&'static str, fn(&mut State));
@@ -60,6 +60,12 @@ pub const ALL: &[Scene] = &[
         live(state);
         state.tab = Tab::Settings;
         state.say("Budget saved", false);
+    }),
+    ("pairing", |state| {
+        live(state);
+        state.tab = Tab::Devices;
+        let url = "https://macbook.tail1234.ts.net/pair#token=ABCDEFGHJKLM".into();
+        state.pairing = Some(PairingUrl { kind: "tailscale-https".into(), label: "Tailscale".into(), url });
     }),
     ("sign-in", |state| state.servers[0].status = Status::SignedOut(None)),
     ("sign-in-wrong", |state| state.servers[0].status = Status::SignedOut(Some("That password is not right.".into()))),
