@@ -27,6 +27,7 @@ import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
+import { SmallerImages } from "./smaller-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { mcpServers } from "./mcp-gateway.ts";
 import { managedPolicy } from "./managed-policy.ts";
@@ -259,6 +260,7 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly icons: ProjectIcons;
   /** Images threads show, kept for while their VMs sleep. */
   readonly images: KeptImages;
+  readonly smallerImages = new SmallerImages();
   readonly webhooks: Webhooks;
   readonly workflows: Workflows;
   private readonly projectSettings: ProjectSettings;
@@ -277,7 +279,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.setMaxListeners(0);
     this.attachments = new Attachments(store.db);
     this.icons = new ProjectIcons(store.db);
-    this.images = new KeptImages(store.db);
+    this.images = new KeptImages(store.db, this.smallerImages);
     this.reported = new Map([...store.snapshots<Shell>("shell")].map(([vmId, shell]) => [vmId, this.owned(vmId, shell)]));
     for (const vmId of this.reported.keys()) this.overlay(vmId);
     this.configs = store.snapshots<ServerConfig>("config");
