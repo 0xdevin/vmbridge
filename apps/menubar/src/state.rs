@@ -12,10 +12,11 @@ use crate::alerts::{self, Goes, Highlight, News};
 use crate::client;
 use crate::format::now_ms;
 use crate::link::{Event, Link};
-use crate::model::{Notice, Overview, Pairing, PairingUrl, Traffic, Vm};
+use crate::model::{Notice, Overview, Pairing, PairingUrl, Traffic, UPDATE, Vm};
 use crate::saved::Saved;
 use crate::ui::logos;
 use crate::ui::moves::Came;
+use crate::updater;
 
 /// Where VM Bridge listens unless it is started with --port.
 pub const LOCAL: &str = "http://127.0.0.1:3774";
@@ -213,6 +214,8 @@ pub struct State {
     pub pairing: Option<PairingUrl>,
     pub permission: Permission,
     asked: bool,
+    /// The app was asked to update itself since it started. A failure waits for the next start.
+    updated: bool,
     pub opens_at_login: bool,
     /// Whether the panel shows.
     pub open: bool,
@@ -250,6 +253,7 @@ impl State {
             pairing: None,
             permission: Permission::NotDetermined,
             asked: false,
+            updated: false,
             opens_at_login: false,
             open: false,
             images: None,
@@ -345,7 +349,11 @@ impl State {
                 if shown && self.vm.as_deref().is_some_and(|id| overview.vm(id).is_none()) {
                     self.vm = None;
                 }
+                if overview.bridge.update.is_none() {
+                    server.notices.retain(|(_, notice)| notice.tag != UPDATE);
+                }
                 server.overview = Some(*overview);
+                self.update_app(index);
                 for notice in news {
                     self.notify(index, &notice);
                 }
@@ -371,6 +379,27 @@ impl State {
             Event::Icon(..) => unreachable!("handled above"),
         }
         tx.request_poll();
+    }
+
+    /// Brings this app up to date once a VM Bridge on another machine runs a newer release than before.
+    fn update_app(&mut self, index: usize) {
+        let Some(app) = self.app.clone() else { return };
+        let Some(overview) = &self.servers[index].overview else { return };
+        let version = overview.bridge.version.clone();
+        // One on this Mac updates the app together with itself.
+        let here = self.servers.iter().any(|server| server.local() && server.overview.is_some());
+        if here || self.updated || !updater::newer(&version, self.saved.up_to_date_with().as_deref()) {
+            return;
+        }
+        self.updated = true;
+        std::thread::spawn(move || {
+            if updater::run() {
+                app.update(move |state, _| {
+                    state.saved.set_up_to_date_with(&version);
+                    state.updated = false;
+                });
+            }
+        });
     }
 
     /// Whether VM Bridge leaves its notifications on this Mac to this app. Turned off here they stay off, but while macOS
@@ -499,10 +528,13 @@ impl State {
     }
 
     /// Opens what a clicked notification was about.
-    pub fn show_notice(&mut self, origin: &str, vm: &str) {
+    pub fn show_notice(&mut self, origin: &str, vm: &str, tx: &mut Tx) {
         if let Some(index) = self.servers.iter().position(|server| server.origin == origin) {
             self.show_server(index);
-            if self.overview().is_some_and(|overview| overview.vm(vm).is_some()) {
+            if vm == UPDATE {
+                self.show_tab(Tab::Settings);
+                tx.scroll_key_to("vm-bridge", 0.0);
+            } else if self.overview().is_some_and(|overview| overview.vm(vm).is_some()) {
                 self.show_vm(vm.to_owned());
             } else {
                 // The click may have started the app, which knows no VMs yet.
@@ -714,6 +746,17 @@ impl State {
         });
     }
 
+    pub fn check_for_updates(&mut self) {
+        self.request(Call::post("/update/check", json!({})), |state, answer| {
+            // An update that was found shows in the next overview. An older VM Bridge does not say what it found.
+            match answer["checked"].as_bool() {
+                Some(true) if answer["available"].is_null() => state.say("VM Bridge is up to date", false),
+                Some(false) => state.say("Could not check for updates. Try again in a minute", true),
+                _ => {}
+            }
+        });
+    }
+
     pub fn save_budget(&mut self) {
         if self.busy() {
             return;
@@ -781,16 +824,16 @@ mod tests {
             let overview = json!({ "vms": [vm("vm1"), vm("vm2")] });
             Event::Overview(Box::new(serde_json::from_value(overview).unwrap()))
         };
-        panel.update(|state, _| state.show_notice(LOCAL, "vm1"));
+        panel.update(|state, tx| state.show_notice(LOCAL, "vm1", tx));
         assert_eq!(panel.state.vm, None);
         panel.update(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
         assert_eq!(panel.state.vm.as_deref(), Some("vm1"));
 
         // Someone who has moved on since stays where they are.
         let mut after = |moves_on: fn(&mut State)| {
-            panel.update(move |state, _| {
+            panel.update(move |state, tx| {
                 state.servers[0].overview = None;
-                state.show_notice(LOCAL, "vm1");
+                state.show_notice(LOCAL, "vm1", tx);
                 moves_on(state);
             });
             panel.update(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
@@ -798,6 +841,24 @@ mod tests {
         };
         assert_eq!(after(|state| state.show_tab(Tab::Settings)), None);
         assert_eq!(after(|state| state.show_vm("vm2".into())).as_deref(), Some("vm2"));
+    }
+
+    #[test]
+    fn an_update_notification_opens_the_settings_and_its_notice_goes_with_the_update() {
+        let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
+        panel.update(|state, tx| {
+            let notice = Notice { tag: UPDATE.into(), title: "VM Bridge 2.0.0 is available".into(), body: String::new() };
+            state.receive(state.servers[0].id, Event::Notice(notice), tx);
+            state.show_notice(LOCAL, UPDATE, tx);
+        });
+        assert_eq!(panel.state.tab, Tab::Settings);
+        let mut overview = |update: Value| {
+            let overview = serde_json::from_value(json!({ "bridge": { "version": "1.0.0", "update": update } })).unwrap();
+            panel.update(move |state, tx| state.receive(state.servers[0].id, Event::Overview(Box::new(overview)), tx));
+            (panel.state.tab, panel.state.servers[0].notices.len())
+        };
+        assert_eq!(overview(json!({ "version": "2.0.0" })), (Tab::Settings, 1));
+        assert_eq!(overview(Value::Null), (Tab::Settings, 0));
     }
 
     #[test]

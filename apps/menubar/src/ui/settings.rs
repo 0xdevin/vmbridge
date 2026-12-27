@@ -19,7 +19,7 @@ pub fn view(state: &State, overview: &Overview) -> El {
         .child(kit::section("VMs", None, vms(state, overview)))
         .child(kit::section("Budget", None, budget(state, &overview.budget)))
         .child(kit::section("This app", None, app(state)))
-        .child(kit::section("VM Bridge", None, bridge(state, overview)))
+        .child(kit::section("VM Bridge", None, bridge(state, overview)).key("vm-bridge"))
 }
 
 fn vms(state: &State, overview: &Overview) -> El {
@@ -157,6 +157,15 @@ fn bridge(state: &State, overview: &Overview) -> El {
             _ => (update.how == "command").then(command),
         };
         lines.push(kit::entry(title, detail, control));
+    } else {
+        let check = button("update-check", "Check", None, Look::Outline, !state.busy(), |state: &mut State| state.check_for_updates());
+        lines.push(setting("Check for updates", None, check));
+    }
+    if let Some(on) = overview.settings.auto_update {
+        let flip = switch("auto-update", "Update automatically", on, move |state, _| {
+            state.call(Call::put("/settings", json!({ "autoUpdate": !on })))
+        });
+        lines.push(setting("Update automatically", None, flip));
     }
     let buttons = row()
         .padding(12.0)

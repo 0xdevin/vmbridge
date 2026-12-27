@@ -173,6 +173,11 @@ export default function Docs() {
                 only installs programs that GitHub confirms were built by VM Bridge&apos;s own release workflow.
               </p>
               <p>
+                VM Bridge notifies you about a new release. When it runs as a background service it also installs the release itself, once no
+                command or terminal is running, and the menu bar app updates with it. Turn that off, or update by hand, under{" "}
+                <strong>Settings</strong>, <strong>Updates</strong>. On a Mac, you can install the menu bar app there too.
+              </p>
+              <p>
                 If the new version does not start within about a minute, the version before comes back with its data, and the update says why. The
                 version before is kept as <Code>vmbridge.previous</Code>. Before a new version changes the database, it saves a copy in{" "}
                 <Code>~/.vmbridge/backups</Code>, and the last three stay there. Don&apos;t put one back yourself once the new version has worked:
@@ -286,7 +291,8 @@ bun run compile        # dist/vmbridge
             <Section id="pair" title="Pair T3 Code">
               <p>
                 The last step of onboarding shows a pairing link and its QR code. For more devices, name each one under{" "}
-                <strong>Settings</strong>, <strong>Devices</strong> and create a link. In T3 Code, add a remote environment and paste the link.
+                <strong>Settings</strong>, <strong>Devices</strong> and create a link. Press <strong>Connect</strong> to open T3 Code
+                on the same computer and pair it. On another device, scan the QR code, or add a remote environment in T3 Code and paste the link.
               </p>
               <List
                 items={[

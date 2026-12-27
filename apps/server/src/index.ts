@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
-import { Admin } from "./admin.ts";
+import { Admin, type MenubarInstall } from "./admin.ts";
 import { CapySandboxes } from "./capy.ts";
 import { CapyConnector } from "./bun/capy-connector.ts";
 import { recordAccess } from "./auth/access-log.ts";
@@ -48,6 +48,7 @@ import type { Store } from "./store.ts";
 import { CloudflareTunnel, requestOrigin } from "./bun/tunnel.ts";
 import { gzipJson } from "./bun/compress.ts";
 import { releaseCheck } from "./release.ts";
+import { Updates } from "./updates.ts";
 import type { Viewer } from "./gateway/relay.ts";
 
 /** A T3 client's RPC socket, or a relayed stream's: a preview tab's or a dev server's. */
@@ -184,6 +185,8 @@ export interface StartOptions {
    * install fails; when it works, this process is stopped before it settles. Without it the dashboard shows the command.
    */
   installUpdate?: () => Promise<void>;
+  /** The menu bar app on this Mac, for the dashboard to install. */
+  menubar?: MenubarInstall;
   /** Fail when VM Bridge does not listen this long after its database is ready. Without it a start may take any time. */
   startWithinMs?: number;
 }
@@ -264,16 +267,21 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const served = () => ({ hosts: listeners.hosts(), port: listeners.port, fixed: host !== undefined, localNetwork: settings.get("localNetwork"), publicUrl });
   network = new BunNetwork({ served, applyAddresses: () => listeners.apply(), settings, secrets, tunnel: () => tunnel });
   // Only the release binary checks (below): from source, `git pull` updates.
-  const release = releaseCheck(settings, version, () => fleet.emit("changed"));
-  const update = {
-    available: release.available,
-    check: compiled ? release.refresh : null,
-    how: options.installUpdate ? ("dashboard" as const) : ("command" as const),
+  const release = releaseCheck(settings, version, () => {
+    fleet.emit("changed");
+    updates.notify();
+  });
+  const updates = new Updates({
+    settings,
+    store: bridge.store,
+    fleet,
+    release: compiled ? release : { ...release, refresh: async () => false },
+    how: options.installUpdate ? "dashboard" : "command",
     install: options.installUpdate ?? null,
-  };
+  });
   const capySandboxes = new CapySandboxes(bridge.store.db, settings, secrets, fleet, traffic);
   const capy = new CapyConnector({ secrets, traffic, fleet, sandboxes: capySandboxes, dir });
-  const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update, capy });
+  const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, updates, menubar: options.menubar ?? null, capy });
   gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
   if (process.platform === "darwin") {
     fleet.on("notice", (notice) => {
@@ -439,7 +447,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
     { name: "Capy sandboxes", everyMs: 120_000, run: () => capySandboxes.maintain(capy.status().state === "running") },
     compact,
     ...(host ? [] : [addresses]),
-    ...(compiled ? [release.job] : []),
+    ...(compiled ? [release.job, updates.job] : []),
   ]);
   // Timers first run an hour from now, and a server restarted more often than that would never refresh an idle Boat
   // connection. Workers' first alarm already runs every job.

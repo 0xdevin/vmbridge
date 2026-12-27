@@ -531,6 +531,20 @@ mod tests {
     }
 
     #[test]
+    fn an_update_notification_opens_where_the_update_is() {
+        let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
+        let mut state = State::new(None);
+        state.servers[0].overview = serde_json::from_value(sample["overview"].clone()).unwrap();
+        let mut panel = Runtime::new(state, view, SIZE, Env::new(true, 2.0));
+        panel.update(|state, tx| state.show_notice(crate::state::LOCAL, crate::model::UPDATE, tx));
+        for _ in 0..90 {
+            panel.frame(1.0 / 60.0);
+        }
+        let button = panel.elements().into_iter().find(|part| part.key.as_deref() == Some("update")).unwrap();
+        assert!((0.0..SIZE.1 - 30.0).contains(&button.rect[1]), "{:?}", button.rect);
+    }
+
+    #[test]
     fn a_value_that_gets_longer_stays_inside_the_panel() {
         let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
         let mut state = State::new(None);

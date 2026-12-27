@@ -49,6 +49,9 @@ This installs `vmbridge` (and `vb` as a short name) in `~/.local/bin`. Run `vmbr
 update: it only installs programs that GitHub confirms were built by this repository's release workflow
 from `main`. If the new version does not start, the version before comes back with its data.
 
+VM Bridge notifies you about a new release. When it runs as a background service it also installs the release
+itself, once no command or terminal is running. Turn that off, or update by hand, under **Settings**, **Updates**.
+
 Or run it on Cloudflare with no machine of your own:
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/vkpdeveloper/vmbridge)
@@ -65,9 +68,10 @@ See [docs/railway.md](docs/railway.md).
 
 1. Run `vmbridge` and open the setup link it prints.
 2. Set a dashboard password, add a provider and sign in your agents.
-3. Scan the last step's QR code with T3 Code, or paste its link there as a remote environment. For
-   OpenCode, Codex, Claude Code, Pi, Grok Build or Droid in your terminal, run `vb opencode`, `vb codex`,
-   `vb claude`, `vb pi`, `vb grok` or `vb droid` in a repository instead.
+3. Press **Connect** to pair T3 Code on the same computer. On another device, scan the QR code with T3 Code, or
+   paste the link there as a remote environment. For OpenCode, Codex, Claude Code, Pi, Grok Build or Droid in
+   your terminal, run `vb opencode`, `vb codex`, `vb claude`, `vb pi`, `vb grok` or `vb droid` in a repository
+   instead.
 
 Pair more devices under **Settings**, **Devices**.
 
@@ -180,10 +184,12 @@ session needs you or a VM has trouble.
 vmbridge menubar
 ```
 
-This puts the app in `~/Applications` and opens it, and `vmbridge update` keeps it up to date. It finds the VM Bridge
-running on the same Mac, and connects to deployments on Cloudflare, Railway or another machine by their address. It
-asks for the dashboard password once and keeps it in the Keychain until you sign out. After an update that changes the
-app, macOS asks whether it may still read that password. Allow it, or type the password in the app again.
+This puts the app in `~/Applications` and opens it. You can also install it from the dashboard, under **Settings**,
+**Updates**. The app updates together with VM Bridge.
+
+It finds the VM Bridge running on the same Mac, and connects to deployments on Cloudflare, Railway or another machine by
+their address. It asks for the dashboard password once and keeps it in the Keychain until you sign out. After an update
+that changes the app, macOS asks whether it may still read that password. Allow it, or type the password in the app again.
 
 While the app is signed in to the VM Bridge on the same Mac, notifications come from the app, and turning them off in
 its settings turns them off. When it is closed, signed out or not allowed to notify, VM Bridge shows them itself.
