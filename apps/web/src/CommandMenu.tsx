@@ -11,7 +11,7 @@ import { searchCommands, type Searchable } from "@/lib/command-search";
 import { canWake, vmRank, vmStatus, vmTitle } from "@/lib/vm-status";
 import { api } from "./api.ts";
 import { ProviderLogo } from "./brand.tsx";
-import { defaultTabs, destinations, type Place, type View } from "./navigation.tsx";
+import { destinations, type Place, recentDestinations, type Route } from "./navigation.tsx";
 import { hasSizes, SizeOption } from "./price.tsx";
 import { sendEach } from "./Vms.tsx";
 
@@ -23,36 +23,28 @@ const arrow = <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={1.75} />;
 type Step = "home" | "providers" | { provider: ProviderId; size?: VmSize };
 type MenuProps = { overview: Overview; onGo: (place: Place) => void };
 
-type Route = { view: View; tab: string | null; vm: string | null };
-const historyLimit = 5; // Current destination and the four before it.
-
 /** Track visits from the sidebar and VM details too. Never store search text or actions. */
 function useRecent(overview: Overview, route: Route) {
   const key = `vmbridge.recent.${overview.bridge.id}`;
   const [recent, setRecent] = useState<string[]>(() => {
     try {
       const saved: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
-      if (Array.isArray(saved)) return [...new Set(saved.filter((id): id is string => typeof id === "string"))].slice(0, historyLimit);
+      if (Array.isArray(saved)) return [...new Set(saved.filter((id): id is string => typeof id === "string"))];
     } catch {}
     return [];
   });
-  const { view, tab, vm } = route;
-  let id: string;
-  if (view === "canvas") id = vm ? `vm:${vm}` : "canvas/";
-  else if (view === "logs") id = vm ? `logs:${vm}` : "logs/";
-  else id = `${view}/${tab ?? defaultTabs(overview)[view]}`;
+  const next = recentDestinations(overview, route, recent);
   useEffect(() => {
-    if (id === recent[0]) return;
-    const next = [id, ...recent.filter((entry) => entry !== id)].slice(0, historyLimit);
+    if (next.length === recent.length && next.every((id, index) => id === recent[index])) return;
     setRecent(next);
     try {
       localStorage.setItem(key, JSON.stringify(next));
     } catch {
       // Storage can be blocked. The menu still remembers visits until reload.
     }
-  }, [id, key, recent]);
+  }, [next, key, recent]);
   // Pressing Enter immediately should take you back to the previous destination.
-  return recent.filter((entry) => entry !== id);
+  return next.slice(1);
 }
 
 export function CommandMenu({ overview, onGo, route }: MenuProps & { route: Route }) {
@@ -247,7 +239,7 @@ function homeChoices({ overview, onGo, change }: ChoiceProps): Choice[] {
       const open = () => onGo({ view: "canvas", vm: vm.id });
       const status = vmStatus(vm, Date.now()).label;
       const choices: Choice[] = [
-        { id: `vm:${vm.id}`, label: title, alias, keywords, icon, hint: status, onSelect: open },
+        { id: `vm:${vm.id}`, vmId: vm.id, label: title, alias, keywords, icon, hint: status, onSelect: open },
         {
           id: `logs:${vm.id}`,
           action: "logs",
@@ -262,6 +254,7 @@ function homeChoices({ overview, onGo, change }: ChoiceProps): Choice[] {
       if (canWake(vm)) {
         choices.push({
           id: `wake:${vm.id}`,
+          vmId: vm.id,
           action: "wake",
           label: `Wake ${title}`,
           alias: alias && `Wake ${alias}`,

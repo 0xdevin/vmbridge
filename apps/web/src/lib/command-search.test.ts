@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { destinations, settingsTabs } from "../navigation.tsx";
+import { destinations, recentDestinations, settingsTabs } from "../navigation.tsx";
 import { searchCommands, type Searchable } from "./command-search.ts";
 
 const menu = destinations({ machine: true, capy: null });
@@ -37,6 +37,14 @@ test("only available tabs appear in the menu", () => {
   const hidden = destinations({ machine: false, capy: null }).map((entry) => entry.place.tab);
   expect(hidden).not.toContain("machine");
   expect(hidden).not.toContain("capy");
+});
+
+test("Recent resolves unavailable bookmarks and drops stale visits before trimming history", () => {
+  const overview = { capy: null, machine: false, setup: { provider: true, github: true, agents: true }, vms: [{ id: "one" }] };
+  const recent = ["accounts/capy", "skills/machine", "logs:gone", "vm:one", "accounts/agents", "settings/repos", "logs:one", "usage/costs"];
+  expect(recentDestinations(overview, { view: "accounts", tab: "capy", vm: null }, recent)).toEqual(["accounts/agents", "vm:one", "settings/repos", "logs:one", "usage/costs"]);
+  expect(recentDestinations(overview, { view: "skills", tab: "machine", vm: null }, [])).toEqual(["skills/installed"]);
+  expect(recentDestinations(overview, { view: "settings", tab: "typo", vm: null }, [])).toEqual(["settings/vms"]);
 });
 
 test("VM titles beat session keywords and equal matches retain the original VM order", () => {
@@ -98,4 +106,32 @@ test("an exact VM name beats a shared prefix even when the menu shows a reposito
 test("VM names can be abbreviated even when a repository title is displayed", () => {
   const vm = { label: "backend", alias: "vm-abc123", keywords: "" };
   expect(searchCommands([vm], "vmabc123")).toEqual([vm]);
+});
+
+test("words inside a VM name survive command prefixes", () => {
+  const commands = ["api", "my-api"].flatMap((name): Searchable[] => [
+    { label: name, keywords: "" },
+    { label: `Wake ${name}`, action: "wake", keywords: "resume" },
+    { label: `Logs for ${name}`, action: "logs", keywords: "" },
+  ]);
+  const top = (query: string) => searchCommands(commands, query)[0]?.label;
+  expect(top("logs my-api")).toBe("Logs for my-api");
+  expect(top("show logs for my-api")).toBe("Logs for my-api");
+  expect(top("wake my-api")).toBe("Wake my-api");
+  expect(top("please wake my-api")).toBe("Wake my-api");
+  expect(top("resume my-api")).toBe("Wake my-api");
+  expect(top("open my-api")).toBe("my-api");
+});
+
+test("a wake command cannot fall through to a different VM if its target is already awake", () => {
+  const awake = { label: "api", vmId: "one", keywords: "" };
+  const other = { label: "Wake api-old", vmId: "two", action: "wake", keywords: "resume" } as const;
+  expect(searchCommands([other, awake], "wake api")).toEqual([awake]);
+  const renamed = { ...awake, label: "backend", alias: "api" };
+  expect(searchCommands([other, renamed], "please resume api")).toEqual([renamed]);
+  const wake = { label: "Wake backend", vmId: "one", action: "wake", keywords: "resume" } as const;
+  expect(searchCommands([other, renamed, wake], "please wake api")).toEqual([wake]);
+  expect(searchCommands([other, renamed, wake], "wake-api")).not.toContain(wake);
+  const duplicate = { ...awake, vmId: "three" };
+  expect(searchCommands([other, renamed, wake, duplicate], "wake api")).toEqual([renamed, duplicate]);
 });

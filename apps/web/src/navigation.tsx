@@ -21,7 +21,7 @@ import {
   Settings01Icon,
   UserAccountIcon,
 } from "@hugeicons/core-free-icons";
-import type { Overview } from "@vmbridge/contracts";
+import type { Overview, VmInfo } from "@vmbridge/contracts";
 import { CapyLogo } from "./brand.tsx";
 import type { Tab } from "./Page.tsx";
 
@@ -103,6 +103,32 @@ export type Place = {
     vm?: V extends "canvas" | "logs" ? string : never;
   };
 }[View];
+
+export type Route = { view: View; tab: string | null; vm: string | null };
+
+/** A bookmark may point at a tab that this bridge no longer offers. Match the page's fallback
+ * and discard stale visits before limiting the history to the current place and four others. */
+export function recentDestinations(overview: Pick<Overview, "machine" | "capy" | "setup"> & { vms: Pick<VmInfo, "id">[] }, { view, tab, vm }: Route, recent: string[]) {
+  const tabs = { accounts: accountTabs(overview), skills: skillTabs(overview), usage: usageTabs, settings: settingsTabs };
+  const available = new Set(["canvas/", "logs/"]);
+  for (const [page, entries] of Object.entries(tabs)) {
+    for (const entry of entries) available.add(`${page}/${entry.id}`);
+  }
+  for (const { id } of overview.vms) {
+    available.add(`vm:${id}`);
+    available.add(`logs:${id}`);
+  }
+
+  let current: string;
+  if (view === "canvas" || view === "logs") {
+    const target = view === "canvas" ? `vm:${vm}` : `logs:${vm}`;
+    current = vm && available.has(target) ? target : `${view}/`;
+  } else {
+    const target = `${view}/${tab}`;
+    current = available.has(target) ? target : `${view}/${defaultTabs(overview)[view]}`;
+  }
+  return [current, ...recent.filter((entry) => entry !== current && available.has(entry))].slice(0, 5);
+}
 
 /** The same destinations and visibility rules as the sidebar and each page's tabs. */
 export function destinations(overview: Pick<Overview, "machine" | "capy">) {
