@@ -18,6 +18,8 @@ const keyLabel = "sandbox-sdk-key";
 /** The SDK's folder, and the one in the home folder that is mounted there (see `mountWorkspace`). */
 const workspace = "/workspace";
 const kept = "/home/sandbox/.workspace";
+/** A file here for each command that was held for approval and given up (see `refuseHeld`). In the home folder, which a long sleep keeps. */
+const withdrawnDir = "/home/sandbox/.vmbridge-withdrawn";
 
 /**
  * What setup and T3 download, most of 2.5 GB, is linked to a folder outside the home folder: Quiet Robot saves the whole
@@ -319,6 +321,28 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     }
   }
 
+  /** A command that does nothing once it is withdrawn, and the file that withdraws it. */
+  function withdrawable(command: string) {
+    const mark = `${withdrawnDir}/${crypto.randomUUID()}`;
+    return { cmd: `[ ! -e ${mark} ] || exit 125\n${command}`, mark };
+  }
+
+  /**
+   * A command held for approval is an error, as nobody may decide for hours. But it still waits, only a person can deny
+   * it, and approved later it would run when VM Bridge has long given it up. So its mark is left in the VM first.
+   */
+  async function refuseHeld(id: string, { status, approval }: Execution, mark: string) {
+    if (status !== "pending_approval") return;
+    const withdrawn = await write(id, mark, new Uint8Array()).then(() => true, () => false);
+    throw fail(
+      `Quiet Robot holds VM Bridge's commands until a person approves them (${approval?.reason ?? "an approval rule"}). Let commands sent with an API key run, at ${dashboard}/policies, then try again. ${
+        withdrawn ? "Approving this one now does nothing." : `This one still waits and would run once approved, so deny it at ${dashboard}/approvals.`
+      }`,
+      "auth",
+      id,
+    );
+  }
+
   async function execute(id: string, input: ExecInput): Promise<ExecResult> {
     const stopped = { exitCode: null, timedOut: true };
     if (input.signal?.aborted) return stopped;
@@ -334,8 +358,9 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
 
     // Started in the background, and read as a stream: a plain run keeps 64 KB of output and ends after 5 minutes. The
     // start is not cut short, as a command whose ID is not known could not be stopped.
+    const { cmd, mark } = withdrawable(command);
     const body = {
-      cmd: command,
+      cmd,
       cwd: input.cwd,
       env: input.env,
       stdin,
@@ -350,13 +375,7 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       if (cause instanceof Refusal && cause.executionId) return ask<Execution>("GET", `/executions/${cause.executionId}`);
       throw cause;
     });
-    if (execution.status === "pending_approval") {
-      throw fail(
-        `Quiet Robot holds VM Bridge's commands until a person approves them (${execution.approval?.reason ?? "an approval rule"}). Let commands sent with an API key run, at ${dashboard}/policies.`,
-        "auth",
-        id,
-      );
-    }
+    await refuseHeld(id, execution, mark);
 
     const finished = new AbortController();
     const output = follow(execution.id, input.onChunk, finished.signal);
@@ -393,9 +412,11 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
   }
 
   /** One of the driver's own commands on a path in the VM. They have no effect when they run twice. */
-  const own = (id: string, cmd: string, path: string) =>
+  const own = (id: string, command: string, path: string) =>
     call(id, async () => {
+      const { cmd, mark } = withdrawable(command);
       const result = await ask<Execution>("POST", at(id, "/exec"), { json: { cmd, env: { LC_ALL: "C", VMBRIDGE_PATH: path }, timeoutMs: requestMs / 2 } });
+      await refuseHeld(id, result, mark);
       if (result.exitCode === 0) return result.stdout ?? "";
       const reason = result.stderr?.trim().slice(0, 300) ?? "";
       throw fail(`Quiet Robot command failed (${result.exitCode}): ${reason}`, /No such file or directory|Not a directory/.test(reason) ? "file_not_found" : "provider", id);
@@ -465,13 +486,51 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     }
   }
 
+  async function pause(id: string) {
+    forget(id);
+    const deadline = Date.now() + busyMs;
+    for (;;) {
+      try {
+        await request("POST", at(id, "/pause"), { timeoutMs: slowRequestMs });
+        break;
+      } catch (cause) {
+        // A command that just ended can still count as running.
+        if (cause instanceof Refusal && cause.code === "busy" && Date.now() < deadline) {
+          await sleep(1000);
+          continue;
+        }
+        // An answer lost on the way back says nothing about the pause.
+        const certain = cause instanceof Refusal && cause.status < 500 && cause.code !== "not_running";
+        if (certain || !(await pauseSettled(id))) throw cause;
+        break;
+      }
+    }
+    forget(id);
+  }
+
+  /** The VMs `resume` started and `awake` has not confirmed yet. */
+  const resumed = new Set<string>();
+
+  /**
+   * Runs a step of waking a VM. When it fails, a VM that this wake started goes back to sleep, as VM Bridge takes it to be
+   * asleep still, and nothing else would stop it. One that was running before stays up: agents may be at work there.
+   */
+  async function waking<T>(id: string, started: (cause: unknown) => boolean, step: () => Promise<T>): Promise<T> {
+    try {
+      return await step();
+    } catch (cause) {
+      if (started(cause)) await pause(id).catch(() => {});
+      throw cause;
+    }
+  }
+
   return {
     name: "quietrobot",
     // The sandbox's name comes from the key, and is unique in the organization.
     keyMode: "exact",
     commandShell: "bash",
     // No "snapshot": Quiet Robot's hold the home folder only, so a VM made from one would lack what a setup script
-    // installed with apt.
+    // put anywhere else.
     capabilities: new Set(["pause", "size", "network-policy"] as const),
 
     /** The key is refused here when it is wrong or can only read, before any VM is made. */
@@ -607,41 +666,33 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
 
     native: (id) => ({ id, api }),
 
-    async pause(id) {
-      await call(id, async () => {
-        const deadline = Date.now() + busyMs;
-        for (;;) {
-          try {
-            await request("POST", at(id, "/pause"), { timeoutMs: slowRequestMs });
-            break;
-          } catch (cause) {
-            // A command that just ended can still count as running.
-            if (cause instanceof Refusal && cause.code === "busy" && Date.now() < deadline) {
-              await sleep(1000);
-              continue;
-            }
-            // An answer lost on the way back says nothing about the pause.
-            const certain = cause instanceof Refusal && cause.status < 500 && cause.code !== "not_running";
-            if (certain || !(await pauseSettled(id))) throw cause;
-            break;
-          }
-        }
-      });
-      forget(id);
-    },
+    pause: (id) => call(id, () => pause(id)),
 
     async resume(id) {
       forget(id);
-      await call(id, async () => {
-        const { memoryKept } = await ask<Sandbox>("POST", at(id, "/resume"), { timeoutMs: slowRequestMs });
-        if (!memoryKept) await mountWorkspace(id);
-      });
+      let answered = false;
+      // A refusal says that it did not start. A lost answer, or an error in between, does not.
+      const started = (cause: unknown) => answered || !(cause instanceof Refusal) || (cause.status >= 500 && cause.code !== "capacity" && !passing.has(cause.code));
+      await call(id, () =>
+        waking(id, started, async () => {
+          const { memoryKept } = await ask<Sandbox>("POST", at(id, "/resume"), { timeoutMs: slowRequestMs });
+          answered = true;
+          if (!memoryKept) await mountWorkspace(id);
+        }),
+      );
+      resumed.add(id);
     },
 
     /** Gives a running VM its full time again before Quiet Robot pauses it. */
     extend,
 
+    /** The end of a wake: a woken VM only has the time it had left when it was paused. */
+    async awake(id: string) {
+      const mine = resumed.delete(id);
+      await waking(id, () => mine, () => extend(id));
+    },
+
     /** The only hosts a VM may reach. Null: any. */
     hosts: (id: string) => call(id, async () => reachable(await read(id))),
-  } satisfies Provider & { verify(): Promise<void>; extend(id: string): Promise<Sandbox>; hosts(id: string): Promise<string[] | null> };
+  } satisfies Provider & { verify(): Promise<void>; extend(id: string): Promise<Sandbox>; awake(id: string): Promise<void>; hosts(id: string): Promise<string[] | null> };
 }

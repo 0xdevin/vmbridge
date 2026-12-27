@@ -145,6 +145,29 @@ describe("Quiet Robot VMs", () => {
     }
   });
 
+  test("a VM that a failed wake started goes back to sleep, and one that was already running stays up", async () => {
+    const paused = (calls: Call[]) => calls.filter((call) => call.path.endsWith("/pause")).length;
+    const failing = (broken: string, answer: Answer, { status = "paused", memoryKept = true } = {}) =>
+      fakeQuietRobot((call) => (call.path.endsWith(broken) ? answer : commands(call) ?? { json: sandbox(call.method === "GET" ? status : "running", { memoryKept }) }));
+    const wake = async ({ provider }: ReturnType<typeof fakeQuietRobot>) => {
+      const box = await sdkDriver({ id: "quietrobot", provider, sleep: "pause" }).wake({ sandboxId: "sbx_1", checkpoint: null } as never);
+      await provider.awake(box.id);
+    };
+    const error = refused(500, "internal");
+    for (const fake of [failing("/exec", error, { memoryKept: false }), failing("/timeout", error), failing("/resume", { lost: true })]) {
+      await expect(wake(fake)).rejects.toBeInstanceOf(Error);
+      expect(paused(fake.calls)).toBe(1);
+    }
+    // Refused, so it never started.
+    const refusedWake = failing("/resume", refused(503, "capacity"));
+    await expect(wake(refusedWake)).rejects.toBeInstanceOf(Error);
+    expect(paused(refusedWake.calls)).toBe(0);
+    // Agents may be at work there.
+    const running = failing("/timeout", error, { status: "running" });
+    await expect(wake(running)).rejects.toBeInstanceOf(Error);
+    expect(paused(running.calls)).toBe(0);
+  });
+
   test("a pause waits for a command that is just ending, and one whose answer was lost is looked up", async () => {
     let busy = 1;
     const waits = fakeQuietRobot((call) => (call.path.endsWith("/pause") && busy-- > 0 ? refused(409, "busy") : { json: sandbox("paused") }));
@@ -169,7 +192,7 @@ describe("Quiet Robot commands", () => {
     const { result, chunks } = await run(provider, { stdin: "in", env: { A: "1" } });
     expect(result).toEqual({ exitCode: 3, timedOut: false });
     expect(chunks).toEqual([{ stream: "stdout", text: "hi\n" }, { stream: "stderr", text: "oh\n" }]);
-    expect(JSON.parse(calls[0]!.body)).toEqual({ cmd: "echo hi", cwd: "/workspace", env: { A: "1" }, stdin: "in", background: true, sudo: "keep", timeoutMs: 120_000 });
+    expect(JSON.parse(calls[0]!.body)).toEqual({ cmd: expect.stringMatching(/^\[ ! -e \S+ \] \|\| exit 125\necho hi$/), cwd: "/workspace", env: { A: "1" }, stdin: "in", background: true, sudo: "keep", timeoutMs: 120_000 });
   });
 
   test("a stream that breaks off goes on where it was", async () => {
@@ -212,8 +235,18 @@ describe("Quiet Robot commands", () => {
       run(fakeQuietRobot((call) => (call.path.endsWith("/output") ? { events } : { json: execution("running", { stderr: "the VM went away" }) })).provider);
     await expect(ends([["missed", { bytes: 9 }], done(0)])).rejects.toThrow("9 bytes of it are lost");
     await expect(ends([done(null, { status: "failed" })])).rejects.toThrow("the VM went away");
-    const held = fakeQuietRobot(() => ({ status: 202, json: execution("pending_approval", { approval: { reason: "Privilege escalation" } }) }));
-    await expect(run(held.provider)).rejects.toThrow("Privilege escalation");
+  });
+
+  test("a command held for approval is given up for good: approved later, it does nothing", async () => {
+    const waits = { status: 202, json: execution("pending_approval", { approval: { reason: "Privilege escalation" } }) };
+    for (const [writes, advice] of [[{}, "Approving this one now does nothing"], [refused(500, "internal"), "deny it at https://quietrobot.ai/app/dashboard/approvals"]] as const) {
+      const held = fakeQuietRobot((call) => (call.method === "PUT" ? writes : waits));
+      await expect(run(held.provider)).rejects.toThrow("Privilege escalation");
+      const { cmd } = JSON.parse(held.calls[0]!.body) as { cmd: string };
+      const mark = held.calls.find((call) => call.method === "PUT")!.query.get("path")!;
+      expect(cmd).toBe(`[ ! -e ${mark} ] || exit 125\necho hi`);
+      await expect(held.provider.files.mkdir("sbx_1", "/workspace/a")).rejects.toThrow(advice);
+    }
   });
 
   test("a long stdin goes up as a file", async () => {
@@ -221,7 +254,7 @@ describe("Quiet Robot commands", () => {
     await run(provider, { stdin: "x".repeat(1_000_000) });
     expect(calls[0]).toMatchObject({ method: "PUT", path: "/sandboxes/sbx_1/files" });
     const body = JSON.parse(calls[1]!.body) as { cmd: string; stdin?: string };
-    expect(body.cmd).toStartWith(`exec < ${calls[0]!.query.get("path")}`);
+    expect(body.cmd).toContain(`\nexec < ${calls[0]!.query.get("path")}`);
     expect(body.stdin).toBeUndefined();
   });
 });

@@ -4,7 +4,7 @@ import { regionField, required, shape, type ProviderDefinition } from "./types.t
 
 /**
  * Quiet Robot (quietrobot.ai/sandboxes). Sleep is a pause that keeps memory, so T3 is still running after a wake. After
- * a week asleep (an hour on the free plan) only the home folder is kept, which holds what is in /workspace, and T3 starts again.
+ * a week asleep (a day when the plan is full, an hour on the free plan) only the home folder is kept, which holds what is in /workspace, and T3 starts again.
  */
 export const quietRobotProvider: ProviderDefinition = {
   id: "quietrobot",
@@ -18,7 +18,7 @@ export const quietRobotProvider: ProviderDefinition = {
       { value: "eu-frankfurt", label: "Europe, Frankfurt" },
     ]),
   ],
-  // Not the whole disk: packages and other changes outside the home folder can be gone after a long sleep.
+  // Not the whole disk: changes outside the home folder can be gone after a long sleep, except packages installed with apt.
   features: { sleep: "pause", keepsDisk: false, keepsMemory: true, limitsInternet: true },
   sizes: [shape(1, 2, { diskGb: 8 }), shape(2, 4, { diskGb: 8 }), shape(4, 8, { diskGb: 8 }), shape(8, 16, { diskGb: 8 })],
   defaultSize: "4x8",
@@ -32,8 +32,7 @@ export const quietRobotProvider: ProviderDefinition = {
       verify: provider.verify,
       async wake(vm) {
         const box = await base.wake(vm);
-        // A woken VM only has the time it had left when it was paused.
-        await provider.extend(box.id);
+        await provider.awake(box.id);
         return box;
       },
       async keepAlive(box) {
