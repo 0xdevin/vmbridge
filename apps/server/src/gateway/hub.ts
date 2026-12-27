@@ -218,6 +218,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly cleanupRetries = new Map<string, ReturnType<typeof setTimeout>>();
   /** One transfer at a time per VM. Large files must not block saving the rest of its transcripts. */
   private readonly savingFiles = new Map<string, Promise<void>>();
+  private readonly stopFileSaves = new AbortController();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /**
    * Per device and thread, the VM and the newest sequence VM Bridge passed the device from that VM while it was awake.
@@ -282,7 +283,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.setMaxListeners(0);
     this.attachments = new Attachments(store.db);
     this.icons = new ProjectIcons(store.db);
-    this.assets = new KeptAssets(store.db, this.smallerImages, store.encryption);
+    this.assets = new KeptAssets(store.db, this.smallerImages, store.encryption, this.stopFileSaves.signal);
     this.reported = new Map([...store.snapshots<Shell>("shell")].map(([vmId, shell]) => [vmId, this.owned(vmId, shell)]));
     for (const vmId of this.reported.keys()) this.overlay(vmId);
     this.configs = store.snapshots<ServerConfig>("config");
@@ -2279,12 +2280,12 @@ export class Hub extends EventEmitter<HubEvents> {
     const previous = this.savingFiles.get(vmId) ?? Promise.resolve();
     const deadline = Date.now() + 60_000;
     const saving = previous.then(async () => {
-      if (this.fleet.backend(vmId) !== backend || Date.now() >= deadline) return;
+      if (this.stopFileSaves.signal.aborted || this.fleet.backend(vmId) !== backend || Date.now() >= deadline) return;
       // Automatic sleep can be due the moment the agent finishes. Don't reset the idle clock for a download.
       const release = this.fleet.lease(vmId, { touch: false });
       try {
         for (const resource of files) {
-          if (Date.now() >= deadline || this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) break;
+          if (this.stopFileSaves.signal.aborted || Date.now() >= deadline || this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) break;
           // A missing file cannot prevent the others being kept.
           await this.keepReplyFile(backend, vmId, threadId, cwd, projectId, resource).catch(() => {});
         }
@@ -2315,7 +2316,7 @@ export class Hub extends EventEmitter<HubEvents> {
     return { ...native, path: path.replace(/(^|\/)\.\//g, "$1"), projectId: str(row?.projectId), workspaceRoot: cwd ?? undefined };
   }
 
-  readPreviewKey(vmId: string, input: Wire, native: Wire) {
+  readPreview(vmId: string, input: Wire, native: Wire) {
     const cwd = str(input.cwd);
     if (!cwd) return;
     const checkout = this.checkoutAt(cwd, vmId);
@@ -2323,20 +2324,21 @@ export class Hub extends EventEmitter<HubEvents> {
     const projectId = checkout?.project.id
       ?? str(this.vmThreads(vmId).find((row) => row.worktreePath === native.cwd)?.projectId)
       ?? this.shells.get(vmId)?.projects?.find((row) => row.workspaceRoot === native.cwd)?.id;
-    return this.assets.previewKey(native, projectId, vmId);
+    return this.assets.previewRequest(vmId, native, projectId);
   }
 
   private async keepReplyFile(backend: Backend, vmId: string, threadId: string, cwd: string | undefined, projectId: string | undefined, resource: Wire) {
+    const { signal } = this.stopFileSaves;
     const attachment = str(resource.attachmentId);
     if (attachment && !this.attachmentThreads(attachment).includes(threadId)) return;
     let answer: Wire;
     try {
-      answer = await backend.call<Wire>("assets.createUrl", { resource }, 10_000);
+      answer = await backend.call<Wire>("assets.createUrl", { resource }, 10_000, signal);
     } catch (error) {
       // T3 signs unrecognized formats only for download.
       if (!(error instanceof T3Rejected) || resource._tag !== "media-file" || resource.disposition) throw error;
       resource = { ...resource, disposition: "attachment" };
-      answer = await backend.call<Wire>("assets.createUrl", { resource }, 10_000);
+      answer = await backend.call<Wire>("assets.createUrl", { resource }, 10_000, signal);
     }
     // T3 opens text files (including CSVs) through projects.readFile and downloads the bytes separately.
     const path = str(resource.path);
@@ -2344,7 +2346,8 @@ export class Hub extends EventEmitter<HubEvents> {
       const input = { cwd, relativePath: path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path };
       const key = this.assets.previewKey(input, projectId);
       if (key) {
-        const value = await backend.call<Wire>("projects.readFile", input, 10_000).catch(() => undefined);
+        const value = await backend.call<Wire>("projects.readFile", input, 10_000, signal).catch(() => undefined);
+        if (signal.aborted) return;
         this.assets.keepPreview(vmId, key, value);
       }
     }
@@ -2665,16 +2668,21 @@ export class Hub extends EventEmitter<HubEvents> {
    * as nothing would put it to sleep later. Gives up after `timeoutMs`, so stopping cannot hang on a slow provider.
    */
   async sleepIdle(timeoutMs: number, now = Date.now()) {
+    // Give file transfers time to finish, reserving half the shutdown budget for provider sleep.
+    const stop = setTimeout(() => this.stopFileSaves.abort(), timeoutMs / 2);
     const sleeping = Promise.all(
       this.fleet.connected().map(async (vmId) => {
-        if (this.fleet.leased(vmId) || this.runDue(vmId, now)) return;
+        if (this.runDue(vmId, now) || (this.fleet.leased(vmId) && !this.savingFiles.has(vmId))) return;
         const shell = await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null);
         if (!shell || hasLiveWork(shell) || this.awaitsLinked(vmId, threadsOf(shell))) return;
+        // A save could have started while the shell was being read. Recheck other leases after it finishes.
+        await this.savingFiles.get(vmId);
+        if (this.fleet.leased(vmId)) return;
         this.traffic.record({ kind: "system", operation: "VM Bridge stopping, sleeping VM", vmId });
         await this.sleepVm(vmId, shell);
       }),
     ).catch(() => {});
-    await Promise.race([sleeping, sleep(timeoutMs)]);
+    await Promise.race([sleeping, sleep(timeoutMs)]).finally(() => clearTimeout(stop));
   }
 
   /**
@@ -2942,6 +2950,7 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   close() {
+    this.stopFileSaves.abort();
     this.emit("close");
     for (const timer of [...this.projectionRefreshes.values(), ...this.deletionRetries.values(), ...this.cleanupRetries.values()]) clearTimeout(timer);
   }

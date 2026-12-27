@@ -678,7 +678,7 @@ describe("attachments through VM Bridge", () => {
     store.addProjectVm("app", "vm1");
     store.setCheckout("app", "vm1", "/workspace/app");
     const thread = { id: threadUuid, projectId: "app", worktreePath: "/workspace/wt" };
-    const projection = { thread, messages: [{ role: "assistant", text: "[Movie](movie.mp4) [Notes](notes.txt)" }] };
+    const projection = { thread, messages: [{ role: "assistant", text: "[Movie](movie.mp4) [Notes](notes.txt) [Sheet](data.csv)" }] };
     vm.backend.json = async <T>() => ({ projection }) as T;
     const invoke = vm.backend.call.bind(vm.backend);
     vm.backend.call = async <T>(tag: string, input: unknown) => {
@@ -703,10 +703,13 @@ describe("attachments through VM Bridge", () => {
     expect(value(await call("projects.readFile", input)).relativePath).toBe("notes.txt");
     expect(woken).toEqual(["vm1"]);
     expect(value(await call("projects.readFile", input, viewer)).relativePath).toBe("notes.txt");
-    store.db.run("UPDATE file_previews SET used_at = 0");
-    expect(hub.assets.sweep()).toBe(1);
+    // All copies expire while the thread stays open. Its links still have to work.
+    hub.assets.sweep(Date.now() + 25 * 60 * 60_000);
+    expect(hub.assets.hasReply(threadUuid)).toBe(false);
     expect(value(await call("projects.readFile", input)).relativePath).toBe("notes.txt");
     expect(woken).toEqual(["vm1", "vm1"]);
+    expect(value(await call("projects.readFile", { ...input, relativePath: "data.csv" })).relativePath).toBe("data.csv");
+    expect(woken).toEqual(["vm1", "vm1", "vm1"]);
     close();
   });
 
@@ -760,7 +763,7 @@ describe("attachments through VM Bridge", () => {
     close();
   });
 
-  test("a CSV preview uses its last read while asleep and wakes on a miss", async () => {
+  test("an unlinked CSV can be read from cache but a miss cannot wake its VM", async () => {
     const vm = fakeVm();
     const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
     const { call, close, woken, hub, client, store } = setup(backends);
@@ -781,8 +784,8 @@ describe("attachments through VM Bridge", () => {
       woken.push(id);
       return vm.backend;
     };
-    expect(value(await call("projects.readFile", { ...input, relativePath: "other.csv" })).relativePath).toBe("other.csv");
-    expect(woken).toEqual(["vm1"]);
+    expect(failure(await call("projects.readFile", { ...input, relativePath: "other.csv" }))).toContain("asleep");
+    expect(woken).toEqual([]);
     close();
   });
 

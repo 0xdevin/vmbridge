@@ -171,7 +171,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `projects.listEntries` | Partial | Awake only. |
 | `projects.listIgnoredFiles` | Partial | Awake only. |
-| `projects.readFile` | Partial | Saved text previews from replies and CSV or TSV reads work during sleep. A device with full access can wake the owner by requesting a missing preview of a linked text file, CSV or TSV. Other reads require an awake VM. |
+| `projects.readFile` | Partial | Saved text previews from replies and CSV or TSV reads work during sleep. Only a missing preview linked from a reply can wake the owner, and only for a device with full access. Other reads require an awake VM. |
 | `projects.searchContents` | Partial | Awake only. |
 | `projects.searchEntries` | Partial | Asleep: searched in the file list the VM saved as it went to sleep, or in GitHub's tree for the branch, and the VM starts waking. Fails when neither is available. |
 | `projects.writeFile` | Compatible | Wakes. |

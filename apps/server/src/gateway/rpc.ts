@@ -1928,11 +1928,11 @@ export class Rpc {
     check();
 
     // Capture the authorized checkout before the read. A worktree can change projects while the VM answers.
-    const preview = tag === "projects.readFile" ? this.hub.readPreviewKey(vmId, payload, routed.payload) : undefined;
+    const preview = tag === "projects.readFile" ? this.hub.readPreview(vmId, payload, routed.payload) : undefined;
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
       if (preview) {
-        const saved = this.hub.assets.preview(vmId, preview);
+        const saved = this.hub.assets.preview(vmId, preview.key);
         if (saved) return this.reply(call, this.hub.out(saved, vmId));
       }
       // The composer's @ file search: a message to this VM is likely next.
@@ -1943,7 +1943,7 @@ export class Rpc {
       check();
       if (found) return this.reply(call, found);
       // Waking one costs money, so a device that views only never does.
-      const wakes = client.access?.level !== "view" && (preview || pullRequestPage.has(tag) || webhookLog.has(tag) || wakesForIssue(tag, payload));
+      const wakes = client.access?.level !== "view" && (preview?.linked || pullRequestPage.has(tag) || webhookLog.has(tag) || wakesForIssue(tag, payload));
       if (!wakes) throw new Error("This VM is asleep. Sending a message wakes it.");
     }
 
@@ -1980,7 +1980,7 @@ export class Rpc {
         client.cancels.delete(String(call.id));
         const exit = frame.exit as Wire | undefined;
         const ok = exit?._tag === "Success";
-        if (preview) this.hub.assets.keepPreview(vmId, preview, ok ? (exit.value as Wire) : undefined);
+        if (preview) this.hub.assets.keepPreview(vmId, preview.key, ok ? (exit.value as Wire) : undefined);
         this.traffic.record({ kind: "rpc", operation: tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
         if (launching) this.hub.reportSetup(launching, ok ? "Workspace handed to T3" : "T3 could not start the thread.", ok ? "done" : "failed");
       });

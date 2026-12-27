@@ -39,6 +39,7 @@ export class KeptAssets {
     private readonly db: Sql,
     private readonly smaller: SmallerImages,
     private readonly encryption: Encryption,
+    private readonly stopping: AbortSignal,
   ) {}
 
   static key(resource: Wire, vmId: string | null) {
@@ -135,12 +136,12 @@ export class KeptAssets {
     const name = t3AssetUrl.exec(relativeUrl)?.[1];
     if (!name || new URL(relativeUrl, "http://vm").pathname !== relativeUrl) return undefined;
     try {
-      const response = await backend.http(relativeUrl, { signal: AbortSignal.timeout(60_000) });
+      const response = await backend.http(relativeUrl, { signal: AbortSignal.any([this.stopping, AbortSignal.timeout(60_000)]) });
       const type = response.headers.get("content-type") || "application/octet-stream";
       const mime = type.split(";")[0]!.trim().toLowerCase();
       const image = mime.startsWith("image/");
       const file = await readFile(response, image ? maxImageBytes : maxUploadBytes);
-      if (!file || !current()) return undefined;
+      if (this.stopping.aborted || !file || !current()) return undefined;
       const { relativeUrl: _, expiresAt: __, ...rest } = answer;
       const id = crypto.randomUUID();
       this.db.transaction(() => {
@@ -224,20 +225,20 @@ export class KeptAssets {
     return relayedAsset(new Response(body, { status: headers.has("content-range") ? 206 : 200, headers }));
   }
 
-  /** Most projects.readFile calls are probes. Only remember text an agent linked, or delimited sheets. */
-  previewKey(input: Wire, projectId: string | undefined, vmId?: string) {
+  previewKey(input: Wire, projectId: string | undefined) {
     if (input.allowMissing || input.encoding || typeof input.relativePath !== "string") return undefined;
     const cwd = str(input.cwd);
     const path = input.relativePath;
-    const key = JSON.stringify([projectId, cwd, cwd && path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path]);
-    if (
-      vmId &&
-      !/\.[ct]sv$/i.test(path) &&
-      !this.db.one("SELECT 1 FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key) &&
-      !this.db.one("SELECT 1 FROM linked_previews WHERE vm_id = ? AND key = ? LIMIT 1", vmId, key)
-    )
-      return undefined;
-    return key;
+    return JSON.stringify([projectId, cwd, cwd && path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path]);
+  }
+
+  /** A spreadsheet read can populate the cache. Only a link in a saved reply justifies starting a VM. */
+  previewRequest(vmId: string, input: Wire, projectId: string | undefined) {
+    const key = this.previewKey(input, projectId);
+    if (!key) return;
+    const linked = !!this.db.one("SELECT 1 FROM linked_previews WHERE vm_id = ? AND key = ? LIMIT 1", vmId, key);
+    if (!linked && !/\.[ct]sv$/i.test(String(input.relativePath)) && !this.db.one("SELECT 1 FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key)) return;
+    return { key, linked };
   }
 
   linkPreview(vmId: string, key: string, threadId: string) {
@@ -270,8 +271,10 @@ export class KeptAssets {
   sweep(now = Date.now()) {
     const previews = this.db.run("DELETE FROM file_previews WHERE used_at < ?", now - keepMs);
     const files = this.db.run("DELETE FROM kept_images WHERE used_at < ?", now - keepMs);
-    // Once a thread has no files, opening it already starts a wake.
-    this.db.run("DELETE FROM linked_previews WHERE NOT EXISTS (SELECT 1 FROM kept_images WHERE thread_id = linked_previews.thread_id)");
+    // A reader may still be looking at the transcript after every cached file has expired.
+    this.db.run(
+      "DELETE FROM linked_previews WHERE NOT EXISTS (SELECT 1 FROM projections WHERE thread_id = linked_previews.thread_id AND vm_id = linked_previews.vm_id)",
+    );
     return previews + files;
   }
 }
