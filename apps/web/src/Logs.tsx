@@ -1,20 +1,20 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { parseAsString, useQueryStates } from "nuqs";
+import { useQueryStates } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { ArrowDown01Icon, File01Icon, LaptopIcon, PauseIcon, PlayIcon, Search01Icon } from "@hugeicons/core-free-icons";
+import { ArrowDown01Icon, Cancel01Icon, File01Icon, LaptopIcon, PauseIcon, PlayIcon, Search01Icon } from "@hugeicons/core-free-icons";
 import type { Overview, TrafficEvent, VmInfo } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Kbd } from "@/components/ui/kbd";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { durationTone, loggedVms, logFilters, type LogFilter } from "@/lib/logs";
 import { cn } from "@/lib/utils";
 import { clock, duration, useTick } from "./api.ts";
 import { Logo, ProviderLogo } from "./brand.tsx";
-import { vmLogs } from "./navigation.tsx";
+import { logParams, useView, vmLogs } from "./navigation.tsx";
 
 /** Identical requests in a row (T3 polls a lot) fold into one line with a count. */
 interface Row {
@@ -111,9 +111,9 @@ const filterIds = Object.keys(logFilters) as LogFilter[];
 
 /** Opens Logs with only this VM's lines. */
 export function VmLogsLink({ vm }: { vm: VmInfo }) {
-  const [, setUrl] = useQueryStates({ view: parseAsString, tab: parseAsString, q: parseAsString, vm: parseAsString });
+  const [, go] = useView();
   return (
-    <Button variant="outline" size="sm" className="self-start" onClick={() => void setUrl({ ...vmLogs(vm), tab: null })}>
+    <Button variant="outline" size="sm" className="self-start" onClick={() => go(vmLogs(vm))}>
       <HugeiconsIcon icon={File01Icon} data-icon="inline-start" strokeWidth={1.75} />
       Show logs
     </Button>
@@ -122,7 +122,7 @@ export function VmLogsLink({ vm }: { vm: VmInfo }) {
 
 export function Logs({ overview, traffic }: { overview: Overview; traffic: TrafficEvent[] }) {
   const now = useTick(5_000);
-  const [{ vm: vmId, q }, setSearch] = useQueryStates({ vm: parseAsString, q: parseAsString.withDefault("") });
+  const [{ vm: vmId, q, within }, setSearch] = useQueryStates(logParams);
   const [filter, setFilter] = useState<LogFilter>("vms");
   const [paused, setPaused] = useState<TrafficEvent[] | null>(null);
   const [atBottom, setAtBottom] = useState(true);
@@ -133,18 +133,19 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
   const source = paused ?? traffic;
   const events = useMemo(() => (vmId ? source.filter((event) => event.vmId === vmId) : source), [source, vmId]);
   const vms = useMemo(() => loggedVms(overview.vms, events), [overview.vms, events]);
-  // Show the selected VM's current name. Editing it switches back to a free-text search.
-  const query = vmId ? (vms.get(vmId)?.name ?? vmId) : q;
+  const vmName = vmId && (vms.get(vmId)?.name ?? vmId);
+  // On VM links, q holds the name for older dashboards. Search within the exact VM separately.
+  const query = vmId ? within : q;
 
   const shown = useMemo(() => {
-    const needle = vmId ? "" : q.trim().toLowerCase();
+    const needle = query.trim().toLowerCase();
     return events.filter((event) => {
       if (!logFilters[filter].match(event)) return false;
       if (!needle) return true;
       const haystack = [event.operation, event.reason, event.provider, event.kind, clients.get(event.clientId ?? ""), vms.get(event.vmId ?? "")?.name ?? event.vmName].join(" ").toLowerCase();
       return haystack.includes(needle);
     });
-  }, [events, vmId, q, filter, clients, vms]);
+  }, [events, query, filter, clients, vms]);
   const rows = useMemo(() => fold(shown), [shown]);
 
   // Follow new lines while the view is at the bottom, like a terminal.
@@ -170,15 +171,32 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
     <div className="flex h-full flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b p-3">
         <InputGroup className="h-9 min-w-48 flex-1">
-          <InputGroupAddon>
-            <HugeiconsIcon icon={Search01Icon} strokeWidth={1.75} />
+          <InputGroupAddon className="max-w-1/2">
+            {vmName ? (
+              <InputGroupButton
+                variant="secondary"
+                className="max-w-full"
+                aria-label={`Remove VM filter for ${vmName}`}
+                title={vmName}
+                onClick={() => {
+                  void setSearch({ vm: null, q: query, within: null });
+                  search.current?.focus();
+                }}
+              >
+                <span className="truncate">{vmName}</span>
+                <HugeiconsIcon icon={Cancel01Icon} strokeWidth={1.75} />
+              </InputGroupButton>
+            ) : (
+              <HugeiconsIcon icon={Search01Icon} strokeWidth={1.75} />
+            )}
           </InputGroupAddon>
           <InputGroupInput
             ref={search}
             data-command-focus=""
-            placeholder="Filter by request, device or VM"
+            placeholder={vmId ? "Filter logs" : "Filter by request, device or VM"}
+            aria-label={vmName ? `Filter logs for ${vmName}` : "Filter logs"}
             value={query}
-            onChange={(event) => void setSearch({ vm: null, q: event.target.value })}
+            onChange={(event) => void setSearch(vmId ? { within: event.target.value } : { q: event.target.value })}
           />
           <InputGroupAddon align="inline-end" className="max-sm:hidden">
             <Kbd>/</Kbd>

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Cancel01Icon, Logout01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
@@ -25,18 +24,8 @@ import { Settings } from "./Settings.tsx";
 import { Skills } from "./Skills.tsx";
 import { Usage } from "./Usage.tsx";
 import { CommandMenu } from "./CommandMenu.tsx";
-import { views, type Place, type View } from "./navigation.tsx";
+import { useView, views, type View } from "./navigation.tsx";
 import { Vms } from "./Vms.tsx";
-
-/**
- * The view, its page's tab and the open VM (see Vms.tsx) live in the URL so a reload keeps your place. A new view starts on its first tab unless the link names one.
- * Links from before pages were merged are rewritten in main.tsx.
- */
-function useView() {
-  // Clear the previous tab and filters unless the destination supplies its own.
-  const [route, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, q: parseAsString, vm: parseAsString });
-  return [route, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: next.q ?? null, vm: next.vm ?? null })] as const;
-}
 
 interface AuthState {
   authenticated: boolean;

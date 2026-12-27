@@ -21,6 +21,7 @@ import {
   Settings01Icon,
   UserAccountIcon,
 } from "@hugeicons/core-free-icons";
+import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import type { Overview, VmInfo } from "@vmbridge/contracts";
 import { CapyLogo } from "./brand.tsx";
 import type { Tab } from "./Page.tsx";
@@ -111,6 +112,14 @@ export function vmLogs({ id, name }: Pick<VmInfo, "id" | "name">) {
 }
 
 export type Route = { view: View; tab: string | null; vm: string | null };
+
+export const logParams = { vm: parseAsString, q: parseAsString.withDefault(""), within: parseAsString.withDefault("") };
+
+/** Keep the current view in the URL. A new destination clears the previous tab and filters. */
+export function useView() {
+  const [route, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, ...logParams });
+  return [route, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: next.q ?? null, vm: next.vm ?? null, within: null })] as const;
+}
 
 /** A bookmark may point at a tab that this bridge no longer offers. Match the page's fallback
  * and discard stale visits before limiting the history to the current place and four others. */
