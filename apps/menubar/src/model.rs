@@ -69,6 +69,8 @@ pub enum CapyState {
 pub struct Bridge {
     pub version: String,
     pub update: Option<Update>,
+    /// A restart changes its public address, so it does not update by itself.
+    pub temporary_address: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

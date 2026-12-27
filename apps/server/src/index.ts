@@ -45,7 +45,7 @@ import { publicOrigin, wantedHosts } from "./bun/network.ts";
 import { Secrets, type Settings, type Plaintext } from "./settings.ts";
 import type { Sql } from "./sql.ts";
 import type { Store } from "./store.ts";
-import { CloudflareTunnel, requestOrigin } from "./bun/tunnel.ts";
+import { CloudflareTunnel, requestOrigin, tunnelMode, tunnelTokenSecret } from "./bun/tunnel.ts";
 import { gzipJson } from "./bun/compress.ts";
 import { releaseCheck } from "./release.ts";
 import { Updates, type UpdatesDeps } from "./updates.ts";
@@ -277,6 +277,10 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
     fleet,
     release: compiled ? release : { ...release, refresh: async () => false },
     how: options.installUpdate ? "dashboard" : "command",
+    temporaryAddress: () => {
+      const { enabled, hostname } = settings.get("cloudflareTunnel");
+      return enabled && tunnelMode(hostname, secrets.has(tunnelTokenSecret)) === "quick";
+    },
     install: options.installUpdate ?? null,
   });
   const capySandboxes = new CapySandboxes(bridge.store.db, settings, secrets, fleet, traffic);

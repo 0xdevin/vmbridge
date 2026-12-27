@@ -174,7 +174,8 @@ export default function Docs() {
               </p>
               <p>
                 VM Bridge notifies you about a new release. When it runs as a background service it also installs the release itself, once no
-                command or terminal is running, and the menu bar app updates with it. Turn that off, or update by hand, under{" "}
+                command or terminal is running, and the menu bar app updates with it. It does not while its public address is a random
+                trycloudflare.com one, which a restart changes. Turn automatic updates off, or update by hand, under{" "}
                 <strong>Settings</strong>, <strong>Updates</strong>. On a Mac, you can install the menu bar app there too.
               </p>
               <p>

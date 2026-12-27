@@ -50,7 +50,8 @@ update: it only installs programs that GitHub confirms were built by this reposi
 from `main`. If the new version does not start, the version before comes back with its data.
 
 VM Bridge notifies you about a new release. When it runs as a background service it also installs the release
-itself, once no command or terminal is running. Turn that off, or update by hand, under **Settings**, **Updates**.
+itself, once no command or terminal is running. It does not while its public address is a random trycloudflare.com
+one, which a restart changes. Turn automatic updates off, or update by hand, under **Settings**, **Updates**.
 
 Or run it on Cloudflare with no machine of your own:
 

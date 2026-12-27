@@ -338,7 +338,6 @@ impl State {
                 if shown {
                     self.signing_in = false;
                 }
-                self.update_app();
             }
             Event::Online => {
                 server.status = Status::Online;
@@ -364,7 +363,6 @@ impl State {
                     server.notices.retain(|(_, notice)| notice.tag != UPDATE);
                 }
                 server.overview = Some(*overview);
-                self.update_app();
                 for notice in news {
                     self.notify(index, &notice);
                 }
@@ -390,24 +388,30 @@ impl State {
             }
             Event::Icon(..) => unreachable!("handled above"),
         }
+        self.update_app();
         tx.request_poll();
     }
 
     /// Brings this app up to date once a VM Bridge on another machine runs a newer release than before.
     fn update_app(&mut self) {
         let Some(app) = self.app.clone() else { return };
-        let Some(version) = self.app_update() else { return };
-        if std::mem::replace(&mut self.updating, true) {
+        if self.updating {
             return;
         }
+        let versions = self.app_updates();
+        if versions.is_empty() {
+            return;
+        }
+        self.updating = true;
         std::thread::spawn(move || {
-            let updated = updater::run(&version);
-            if !updated {
+            // One may not be out yet, while another is.
+            let updated = versions.into_iter().find(|version| updater::run(version));
+            if updated.is_none() {
                 std::thread::sleep(UPDATE_RETRY);
             }
             app.update(move |state, _| {
                 state.updating = false;
-                if updated {
+                if let Some(version) = updated {
                     state.saved.set_up_to_date_with(&version);
                 } else {
                     state.update_app();
@@ -416,15 +420,15 @@ impl State {
         });
     }
 
-    /// The release to bring this app up to. None while a VM Bridge on this Mac runs, or may: it updates the app with itself.
-    fn app_update(&self) -> Option<String> {
-        if self.servers.iter().any(|server| server.local() && matches!(server.status, Status::Connecting | Status::Online)) {
-            return None;
+    /// The releases this app could be brought up to. None while a VM Bridge on this Mac runs, or may: it updates the app with itself.
+    fn app_updates(&self) -> Vec<String> {
+        if self.servers.iter().any(|server| server.loopback() && matches!(server.status, Status::Connecting | Status::Online)) {
+            return Vec::new();
         }
         let have = self.saved.up_to_date_with();
-        let mut versions =
-            self.servers.iter().filter(|server| !server.local()).filter_map(|server| Some(&server.overview.as_ref()?.bridge.version));
-        versions.find(|version| updater::newer(version, have.as_deref())).cloned()
+        let versions =
+            self.servers.iter().filter(|server| !server.loopback()).filter_map(|server| Some(&server.overview.as_ref()?.bridge.version));
+        versions.filter(|version| updater::newer(version, have.as_deref())).cloned().collect()
     }
 
     /// Whether VM Bridge leaves its notifications on this Mac to this app. Turned off here they stay off, but while macOS
@@ -903,15 +907,24 @@ mod tests {
     fn the_app_follows_another_machine_only_while_no_vm_bridge_runs_here() {
         let mut state = State::new(None);
         let overview = |version: &str| serde_json::from_value(json!({ "bridge": { "version": version } })).unwrap();
-        state.servers.push(Server::new("https://vm.example.com".into()));
-        state.servers[0].overview = overview("3.0.0");
-        state.servers[1].overview = overview("2.0.0");
-        for (status, update) in [(Status::Connecting, None), (Status::Online, None), (Status::Offline(String::new()), Some("2.0.0"))] {
-            state.servers[0].status = status;
-            assert_eq!(state.app_update().as_deref(), update);
+        for (origin, version) in
+            [("http://localhost:4000", "3.0.0"), ("https://a.example.com", "2.1.0"), ("https://b.example.com", "2.0.0")]
+        {
+            state.servers.push(Server::new(origin.into()));
+            state.servers.last_mut().unwrap().overview = overview(version);
+        }
+        let offline = || Status::Offline(String::new());
+        for (default_port, other_port, updates) in [
+            (Status::Connecting, offline(), vec![]),
+            (offline(), Status::Online, vec![]),
+            (Status::NotSetUp, offline(), vec!["2.1.0", "2.0.0"]),
+        ] {
+            state.servers[0].status = default_port;
+            state.servers[1].status = other_port;
+            assert_eq!(state.app_updates(), updates);
         }
         state.saved.set_up_to_date_with("2.0.0");
-        assert_eq!(state.app_update(), None);
+        assert_eq!(state.app_updates(), ["2.1.0"]);
     }
 
     #[test]

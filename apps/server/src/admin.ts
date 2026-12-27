@@ -1381,7 +1381,7 @@ export class Admin {
         };
       });
     return {
-      bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.deps.updates.status(), menubar: this.deps.menubar && { installed: this.deps.menubar.installed(), ...this.menubarInstall } },
+      bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.deps.updates.status(), temporaryAddress: this.deps.updates.temporaryAddress, menubar: this.deps.menubar && { installed: this.deps.menubar.installed(), ...this.menubarInstall } },
       setup: {
         provider: Boolean(defaultProvider),
         github: secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active,

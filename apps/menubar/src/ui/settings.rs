@@ -158,7 +158,8 @@ fn bridge(state: &State, overview: &Overview) -> El {
         lines.push(setting("Check for updates", None, check));
     }
     if let Some(on) = overview.settings.auto_update {
-        lines.push(toggle("auto-update", "Update automatically", None, on, move |state, _| {
+        let waits = overview.bridge.temporary_address.then(|| "Waits, as a restart changes your address".to_owned());
+        lines.push(toggle("auto-update", "Update automatically", waits, on, move |state, _| {
             state.call(Call::put("/settings", json!({ "autoUpdate": !on })))
         }));
     }

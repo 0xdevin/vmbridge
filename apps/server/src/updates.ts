@@ -13,6 +13,8 @@ export interface UpdatesDeps {
   fleet: Pick<Fleet, "emit" | "listenerCount" | "leased" | "moving">;
   release: Pick<ReturnType<typeof releaseCheck>, "available" | "refresh">;
   how: BridgeUpdate["how"];
+  /** Whether a restart changes the address devices use, as with a random trycloudflare.com one. */
+  temporaryAddress: () => boolean;
   /**
    * Installs `version`. When it works, this process is stopped before it settles. It settles with nothing installed when
    * `ready` is false once the download is done. Null where VM Bridge can't.
@@ -30,6 +32,10 @@ export class Updates {
   /** Null where VM Bridge can't install a release itself. */
   get automatic() {
     return this.deps.install ? this.deps.settings.get("autoUpdate") : null;
+  }
+
+  get temporaryAddress() {
+    return this.deps.temporaryAddress();
   }
 
   status(): BridgeUpdate | null {
@@ -51,8 +57,8 @@ export class Updates {
     if (this.installing) return true;
     this.installing = true;
     this.failed = null;
-    // Work can start while the release downloads.
-    void install(version, () => !automatic || this.quiet())
+    // Work can start, or automatic updates be turned off, while the release downloads.
+    void install(version, () => !automatic || this.mayRestart())
       .catch((error) => {
         this.failed = { version, error: error instanceof Error ? error.message : String(error), at: Date.now() };
       })
@@ -72,7 +78,7 @@ export class Updates {
       this.notify();
       const version = this.deps.release.available();
       // A release that did not start here would not start the next time either. The Update button still tries it.
-      if (!version || !this.automatic || this.undone(version) || !this.quiet()) return;
+      if (!version || this.undone(version) || !this.mayRestart()) return;
       // After a failure, such as no internet, it waits as long as between two checks.
       if (Date.now() - (this.failure(version)?.at ?? 0) < releaseCheckMs) return;
       this.install({ automatic: true });
@@ -97,7 +103,7 @@ export class Updates {
   }
 
   private next() {
-    if (this.automatic) return "It installs by itself once no command or terminal is running.";
+    if (this.automatic && !this.temporaryAddress) return "It installs by itself once no command or terminal is running.";
     if (this.deps.how === "command") return "Run `vmbridge update` to install it.";
     return "Open VM Bridge to update.";
   }
@@ -111,6 +117,11 @@ export class Updates {
   private undone(version: string) {
     const failed = this.deps.settings.get("failedUpdate");
     return failed?.version === version ? failed.reason : null;
+  }
+
+  /** Whether VM Bridge may restart unasked. No one may be there to give devices a new address. */
+  private mayRestart() {
+    return this.automatic === true && !this.temporaryAddress && this.quiet();
   }
 
   /** Whether a restart would cut nothing off. Agents work on their VMs, so they run on through it. */

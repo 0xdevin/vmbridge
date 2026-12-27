@@ -116,7 +116,7 @@ test("where the menu bar app can't be installed, the dashboard is told and refus
 function updatesWith(deps: Partial<Pick<UpdatesDeps, "how" | "install">> = {}) {
   const settings = new Settings(openDatabase(":memory:"));
   const notices: Notice[] = [];
-  const state = { vm: "ready", leased: false, moving: false, listening: true, installs: 0, available: "2.0.0" as string | null };
+  const state = { vm: "ready", leased: false, moving: false, listening: true, installs: 0, available: "2.0.0" as string | null, temporaryAddress: false };
   const updates = new Updates({
     settings,
     store: { vms: () => [{ id: "vm-1", state: state.vm }] },
@@ -128,6 +128,7 @@ function updatesWith(deps: Partial<Pick<UpdatesDeps, "how" | "install">> = {}) {
     },
     release: { available: () => state.available, refresh: async () => true },
     how: "dashboard",
+    temporaryAddress: () => state.temporaryAddress,
     install: async () => void state.installs++,
     ...deps,
   } as unknown as UpdatesDeps);
@@ -136,7 +137,7 @@ function updatesWith(deps: Partial<Pick<UpdatesDeps, "how" | "install">> = {}) {
 
 test("an automatic update waits until a restart cuts nothing off", async () => {
   const { state, updates } = updatesWith();
-  for (const busy of [{ leased: true }, { moving: true }, { vm: "starting" }, { vm: "provisioning" }]) {
+  for (const busy of [{ leased: true }, { moving: true }, { vm: "starting" }, { vm: "provisioning" }, { temporaryAddress: true }]) {
     const before = { ...state };
     Object.assign(state, busy);
     await updates.job.run();
@@ -162,6 +163,18 @@ test("work that starts while an automatic update downloads puts it off, but not 
   expect(notices).toHaveLength(1);
   updates.install();
   expect(installed).toEqual(["2.0.0"]);
+});
+
+test("turning automatic updates off stops the one that is downloading", async () => {
+  let installs = 0;
+  const { settings, updates } = updatesWith({
+    install: async (_, ready) => {
+      settings.set("autoUpdate", false);
+      if (ready()) installs++;
+    },
+  });
+  await updates.job.run();
+  expect(installs).toBe(0);
 });
 
 test("an automatic update never runs when turned off, nor for a release that was undone", async () => {

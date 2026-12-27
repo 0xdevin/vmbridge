@@ -10,9 +10,7 @@ import { api, loopback } from "./api.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { Section } from "./Page.tsx";
 
-// The folder install.sh puts it in, which may not be on the PATH yet.
-const installOnMac =
-  'curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh && "${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}/vmbridge" menubar';
+const installOnMac = "curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh -s menubar";
 
 export function Updates({ overview }: { overview: Overview }) {
   return (
@@ -23,7 +21,7 @@ export function Updates({ overview }: { overview: Overview }) {
   );
 }
 
-function Release({ bridge: { version, update }, automatic }: { bridge: Overview["bridge"]; automatic: boolean | null }) {
+function Release({ bridge: { version, update, temporaryAddress }, automatic }: { bridge: Overview["bridge"]; automatic: boolean | null }) {
   const check = useAction();
   const install = useAction();
   const saving = useAction();
@@ -61,7 +59,11 @@ function Release({ bridge: { version, update }, automatic }: { bridge: Overview[
           />
           <FieldContent>
             <FieldLabel htmlFor="auto-update">Update automatically</FieldLabel>
-            <FieldDescription>Waits until no command or terminal is running.</FieldDescription>
+            <FieldDescription>
+              {temporaryAddress
+                ? "Waits while your address is a random trycloudflare.com one, because a restart changes it."
+                : "Waits until no command or terminal is running."}
+            </FieldDescription>
             {saving.error && <FieldError>{saving.error}</FieldError>}
           </FieldContent>
         </Field>

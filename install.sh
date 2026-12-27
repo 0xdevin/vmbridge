@@ -2,6 +2,7 @@
 # Installs VM Bridge (server, dashboard and CLI in one file) on macOS or Linux.
 #   curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh
 # VMBRIDGE_INSTALL_DIR picks where the file goes (default ~/.local/bin).
+# With arguments it runs that command right after, such as `sh -s menubar`.
 set -eu
 
 repo="vkpdeveloper/vmbridge"
@@ -75,6 +76,9 @@ case ":$PATH:" in
     echo "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.$(basename "${SHELL:-sh}")rc"
     ;;
 esac
+
+# This script may still be coming in on stdin.
+if [ $# -gt 0 ]; then exec "$dir/vmbridge" "$@" </dev/null; fi
 
 echo
 echo "Start it with: vmbridge (or vb)"

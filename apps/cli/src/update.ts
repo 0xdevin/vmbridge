@@ -116,6 +116,8 @@ function cantWrite(error: unknown) {
 export async function downloadProgram(release: string, name = release) {
   // Installed while the one before still runs, as by install.sh.
   if (!isNewer(release, version)) throw new Error(`VM Bridge ${version} is installed already. Restart VM Bridge to use it.`);
+  // The background service chose it from a check up to some hours ago. The release may have been taken back since.
+  if (isNewer(release, await latestVersion())) throw new Error(`VM Bridge ${release} is not the latest release anymore. Nothing was changed.`);
   const noRoom = noRoomForCopy(databasePath());
   if (noRoom) throw new Error(`There is no room for a copy of the database, which an update needs in case it fails: ${noRoom}. Nothing was changed.`);
 

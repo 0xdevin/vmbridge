@@ -100,7 +100,7 @@ export class BridgeObject extends DurableObject<Env> {
       fleet.emit("changed");
       updates.notify();
     });
-    const updates = new Updates({ settings: bridge.settings, store: bridge.store, fleet, release, how: "cloudflare", install: null });
+    const updates = new Updates({ settings: bridge.settings, store: bridge.store, fleet, release, how: "cloudflare", temporaryAddress: () => false, install: null });
     const admin = new Admin({ ...bridge, version: packageJson.version, startedAt: Date.now(), network: workerNetwork, passwordSource: `the Worker's ${passwordVariable} secret`, updates, menubar: null, capy: null });
     gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
     const jobs = new AlarmJobs(this.ctx.storage, [...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }), release.job, updates.job]);

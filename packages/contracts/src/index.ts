@@ -1007,6 +1007,8 @@ export interface Overview {
     version: string;
     startedAt: number;
     update: BridgeUpdate | null;
+    /** The public address is a random one that a restart changes, so VM Bridge does not update by itself. */
+    temporaryAddress: boolean;
     /** The menu bar app on the Mac VM Bridge runs on. Null where VM Bridge can't install it, as on Linux. */
     menubar: { installed: boolean; installing: boolean; error: string | null } | null;
   };
