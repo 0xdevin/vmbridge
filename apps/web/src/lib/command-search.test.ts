@@ -229,8 +229,10 @@ test("bare wake lists actions first, while a named wake preserves competing VM l
 test("a wake shortcut does not hide a matching session on another VM", () => {
   const api = { label: "api", vmId: "one", keywords: "" };
   const wake = { label: "Wake api", vmId: "one", action: "wake", keywords: "resume" } as const;
-  const session = { label: "backend", vmId: "two", keywords: "two Instabox Wake API rollout" };
-  for (const query of ["wake api", "please wake api"]) {
-    expect(searchCommands([api, wake, session], query)).toEqual([session, wake]);
+  for (const title of ["Wake API rollout", "fix wake timer API", "API wake timer"]) {
+    const session = { label: "backend", vmId: "two", keywords: `two Instabox ${title}` };
+    for (const query of ["wake api", "please wake api"]) {
+      expect(searchCommands([api, wake, session], query)).toEqual([session, wake]);
+    }
   }
 });

@@ -66,6 +66,12 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   };
   const namedWake = requested.wake && argument !== "";
 
+  // A tab, its parent, a VM and its session titles can match words in any order.
+  function matchesWords({ label, alias, keywords }: T) {
+    const terms = normalize(`${label} ${alias ?? ""} ${keywords}`);
+    return words.length > 0 && words.every((word) => terms.includes(word));
+  }
+
   // A literal name like "open-api" wins over the parsed "api". Also preserve abbreviated
   // lookups such as "wake api" for "wake-api-server" before considering a wake shortcut.
   function navigationScore(item: T) {
@@ -78,7 +84,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     if (!namedWake) return 0;
     const fuzzy = Math.max(...values.map((name) => defaultFilter(name, parsedName)));
     if (fuzzy >= 0.08) return 1 + fuzzy;
-    return literalWords(item.keywords).includes(parsedName) ? 1 : 0;
+    return matchesWords(item) ? 1 : 0;
   }
 
   // Resolve the name against all VMs before considering which ones can wake. An unavailable
@@ -101,7 +107,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   function score(item: T) {
     const priority = navigationScore(item);
     if (priority) return priority;
-    const { label, alias, keywords, action, vmId } = item;
+    const { label, alias, action, vmId } = item;
     if (action && !requested[action]) return 0;
     // Bare "wake" lists choices. Never use synonyms or fuzzy matching to start a VM.
     if (action === "wake") {
@@ -119,9 +125,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     if (title.startsWith(target)) return 0.95;
     if (title.includes(target) || (!action && title.includes(phrase))) return 0.9;
 
-    // A tab, its parent and its aliases can appear in any order.
-    const terms = normalize(`${label} ${alias ?? ""} ${keywords}`);
-    if (words.length && words.every((word) => terms.includes(word))) return 0.8;
+    if (matchesWords(item)) return 0.8;
 
     // An unfamiliar harness name should still find the sign-in page.
     if (words.includes("signin") && title.includes("signin")) return 0.7;

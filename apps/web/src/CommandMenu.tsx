@@ -23,26 +23,14 @@ const arrow = <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={1.75} />;
 type Step = "home" | "providers" | { provider: ProviderId; size?: VmSize } | { wake: string };
 type MenuProps = { overview: Overview; onGo: (place: Place) => void };
 
-/** Track visits from the sidebar and VM details too. Never store search text or actions. */
+/** Keep history in this dashboard only, so signing out or reloading clears it. */
 function useRecent(overview: Overview, route: Route) {
-  const key = `vmbridge.recent.${overview.bridge.id}`;
-  const [recent, setRecent] = useState<string[]>(() => {
-    try {
-      const saved: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
-      if (Array.isArray(saved)) return [...new Set(saved.filter((id): id is string => typeof id === "string"))];
-    } catch {}
-    return [];
-  });
+  const [recent, setRecent] = useState<string[]>([]);
   const next = recentDestinations(overview, route, recent);
   useEffect(() => {
     if (next.length === recent.length && next.every((id, index) => id === recent[index])) return;
     setRecent(next);
-    try {
-      localStorage.setItem(key, JSON.stringify(next));
-    } catch {
-      // Storage can be blocked. The menu still remembers visits until reload.
-    }
-  }, [next, key, recent]);
+  }, [next, recent]);
   // Pressing Enter immediately should take you back to the previous destination.
   return next.slice(1);
 }
