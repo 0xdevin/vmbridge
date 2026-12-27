@@ -87,9 +87,11 @@ export class KeptAssets {
     return !!this.db.one("SELECT 1 FROM kept_images WHERE thread_id = ? LIMIT 1", threadId);
   }
 
-  forget(key: string) {
-    this.fetching.delete(key);
-    this.db.run("DELETE FROM kept_images WHERE key = ?", key);
+  /** Retire the lookup key but let readers keep using the immutable URL until the usual sweep. */
+  forget(key: string, exceptRevision: string | null = null) {
+    const pending = this.fetching.get(key);
+    if (pending && (exceptRevision === null || pending.revision !== exceptRevision)) this.fetching.delete(key);
+    this.db.run("UPDATE kept_images SET key = id, thread_id = NULL WHERE key = ? AND (? IS NULL OR revision IS NOT ?)", key, exceptRevision, exceptRevision);
   }
 
   keep(vmId: string, resource: Wire, answer: Wire, backend: Pick<Backend, "http">, threadId?: string): Promise<Wire | undefined> {
@@ -100,11 +102,7 @@ export class KeptAssets {
     if (!KeptAssets.fixed(resource)) {
       const { disposition, ...preview } = resource;
       const other = KeptAssets.key(disposition ? preview : { ...preview, disposition: "attachment" }, vmId);
-      if (other) {
-        const pending = this.fetching.get(other);
-        if (pending && (!revision || pending.revision !== revision)) this.fetching.delete(other);
-        this.db.run("DELETE FROM kept_images WHERE key = ? AND (? IS NULL OR revision IS NOT ?)", other, revision, revision);
-      }
+      if (other) this.forget(other, revision);
     }
     const kept = this.db.one<Kept>("SELECT revision FROM kept_images WHERE key = ?", key);
     if (kept && kept.revision === revision && (revision !== null || KeptAssets.fixed(resource))) return Promise.resolve(this.answer(key));

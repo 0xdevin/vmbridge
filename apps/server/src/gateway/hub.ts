@@ -2265,6 +2265,8 @@ export class Hub extends EventEmitter<HubEvents> {
     const row = shellRow ?? value.thread;
     if (!backend || isWorking(row) || isWorking(value.thread)) return;
     const cwd = this.threadRoot(vmId, row) ?? this.threadRoot(vmId, value.thread) ?? undefined;
+    const projectId = str(row.projectId);
+    if (value.thread.projectId && value.thread.projectId !== projectId) return;
     const files = replyFiles(value, threadId, cwd, str(row.latestRunId));
     if (!files.length) return;
     const previous = this.savingFiles.get(vmId) ?? Promise.resolve();
@@ -2277,7 +2279,7 @@ export class Hub extends EventEmitter<HubEvents> {
         for (const resource of files) {
           if (Date.now() >= deadline || this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) break;
           // A missing file cannot prevent the others being kept.
-          await this.keepReplyFile(backend, vmId, threadId, cwd, resource).catch(() => {});
+          await this.keepReplyFile(backend, vmId, threadId, cwd, projectId, resource).catch(() => {});
         }
       } finally {
         release();
@@ -2299,15 +2301,14 @@ export class Hub extends EventEmitter<HubEvents> {
     const native = this.into(resource, vmId);
     let path = str(native.path);
     if (!path) return native;
-    if (!path.startsWith("/") && !path.startsWith("~")) {
-      const row = this.rowOf(vmId, String(resource.threadId));
-      const cwd = row && this.threadRoot(vmId, row);
-      if (cwd) path = `${cwd}/${path}`;
-    }
-    return { ...native, path: path.replace(/(^|\/)\.\//g, "$1") };
+    const row = this.vmThreads(vmId).find((thread) => thread.id === resource.threadId);
+    const cwd = row && this.threadRoot(vmId, row);
+    if (cwd && !path.startsWith("/") && !path.startsWith("~")) path = `${cwd}/${path}`;
+    // A thread can move to another project without changing VMs or even moving its worktree.
+    return { ...native, path: path.replace(/(^|\/)\.\//g, "$1"), projectId: str(row?.projectId), workspaceRoot: cwd ?? undefined };
   }
 
-  private async keepReplyFile(backend: Backend, vmId: string, threadId: string, cwd: string | undefined, resource: Wire) {
+  private async keepReplyFile(backend: Backend, vmId: string, threadId: string, cwd: string | undefined, projectId: string | undefined, resource: Wire) {
     const attachment = str(resource.attachmentId);
     if (attachment && !this.attachmentThreads(attachment).includes(threadId)) return;
     let answer: Wire;
@@ -2330,7 +2331,8 @@ export class Hub extends EventEmitter<HubEvents> {
       }
     }
     if (this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) return;
-    await this.assets.keep(vmId, resource, this.out(answer, vmId) as Wire, backend, threadId);
+    const file = attachment ? resource : { ...resource, projectId, workspaceRoot: cwd };
+    await this.assets.keep(vmId, file, this.out(answer, vmId) as Wire, backend, threadId);
   }
 
   private rowOf(vmId: string, threadId: string): Row | undefined {

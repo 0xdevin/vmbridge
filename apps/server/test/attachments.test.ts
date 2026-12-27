@@ -22,6 +22,7 @@ function fakeVm() {
   const requests: { tag: string; payload: Wire }[] = [];
   const uploads: { path: string; bytes: Uint8Array; type: string | null }[] = [];
   const assets: { path: string; range: string | null }[] = [];
+  let report = (_item: Wire) => {};
   let minted = 0;
   let assetResponse = () => new Response("png", { headers: { "content-type": "image/png", "cache-control": "private, max-age=3600" } });
   let assetAnswer: Wire = {};
@@ -38,6 +39,7 @@ function fakeVm() {
   const backend = {
     request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
       requests.push({ tag, payload });
+      if (tag === "orchestration.subscribeShell") report = (item) => handler({ _tag: "Chunk", values: [item] });
       queueMicrotask(() => handler({ _tag: "Exit", exit: { _tag: "Success", value: answer(tag, payload) } }));
       return () => {};
     },
@@ -56,6 +58,7 @@ function fakeVm() {
   } as unknown as Backend;
   return {
     backend,
+    report: (item: Wire) => report(item),
     requests,
     uploads,
     assets,
@@ -436,12 +439,6 @@ describe("attachments through VM Bridge", () => {
       leases++;
       return () => { leases--; };
     };
-    let report = (_item: Wire) => {};
-    const request = vm.backend.request.bind(vm.backend);
-    vm.backend.request = (tag, input, receive) => {
-      if (tag === "orchestration.subscribeShell") report = (item) => receive({ _tag: "Chunk", values: [item] });
-      return request(tag, input, receive);
-    };
     vm.backend.json = async <T>() => ({ projection }) as T;
     vm.backend.http = async (path) => {
       const name = decodeURIComponent(path.split("/").at(-1)!);
@@ -461,8 +458,8 @@ describe("attachments through VM Bridge", () => {
       return { relativeUrl: `/api/assets/signed.token/${encodeURIComponent(name)}`, fileRevision: "1" } as T;
     };
     await hub.fleet.onConnect("vm1", vm.backend);
-    report({ kind: "snapshot", snapshot: { projects: [], threads: [] } });
-    report({ kind: "thread.updated", thread, location: "active" });
+    vm.report({ kind: "snapshot", snapshot: { projects: [], threads: [] } });
+    vm.report({ kind: "thread.updated", thread, location: "active" });
     // The shell is always subscribed, even when no device is watching this thread.
     await started.promise;
     expect(store.projection(thread.id, "vm1")).toBeDefined();
@@ -599,6 +596,32 @@ describe("attachments through VM Bridge", () => {
     close();
   });
 
+  test("moving a thread on the same VM cannot give the new project a pending file from the old project", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { hub, call, client, close, woken } = setup(backends);
+    const started = Promise.withResolvers<void>();
+    const file = Promise.withResolvers<Response>();
+    vm.backend.http = () => {
+      started.resolve();
+      return file.promise;
+    };
+    await hub.fleet.onConnect("vm1", vm.backend);
+    const thread = { id: threadUuid, projectId: "old", worktreePath: "/workspace/wt", status: "completed" };
+    vm.report({ kind: "snapshot", snapshot: { projects: [], threads: [thread] } });
+    const resource = { _tag: "media-file", threadId: threadUuid, path: "report.pdf" };
+    const pending = call("assets.createUrl", { resource });
+    await started.promise;
+    vm.report({ kind: "thread.updated", thread: { ...thread, projectId: "new" }, location: "active" });
+    file.resolve(new Response("old project", { headers: { "content-type": "application/pdf" } }));
+    expect(value(await pending).relativeUrl).toContain("/kept.");
+    backends.vm1 = undefined;
+    const viewer = { ...client, access: { level: "view" as const, projects: ["new"] } };
+    expect(failure(await call("assets.createUrl", { resource }, viewer))).toContain("asleep");
+    expect(woken).toEqual([]);
+    close();
+  });
+
   test("a saved attachment with no disposition can be downloaded while asleep", async () => {
     const vm = fakeVm();
     const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
@@ -612,9 +635,10 @@ describe("attachments through VM Bridge", () => {
     close();
   });
 
-  test("a partial response cannot replace a changed file or leave its old copy available", async () => {
+  test("a failed refresh preserves a published video URL without issuing it to new readers", async () => {
     const vm = fakeVm();
-    const { call, fetch, close } = setup({ vm1: vm.backend });
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { call, fetch, close, hub, woken } = setup(backends);
     const resource = { _tag: "media-file", threadId: threadUuid, path: "clip.mp4" };
     vm.answerAssets({ relativeUrl: "/api/assets/payload.signature/clip.mp4", fileRevision: "1" });
     vm.serve(() => new Response("clip", { headers: { "content-type": "video/mp4" } }));
@@ -622,7 +646,14 @@ describe("attachments through VM Bridge", () => {
     vm.answerAssets({ fileRevision: "2", relativeUrl: "/api/assets/payload.signature/clip.mp4" });
     vm.serve(() => new Response("cl", { status: 206, headers: { "content-type": "video/mp4" } }));
     expect(value(await call("assets.createUrl", { resource })).relativeUrl).toBe("/api/assets/vm1.payload.signature/clip.mp4");
-    expect((await fetch(String(first.relativeUrl))).status).toBe(404);
+    expect(await (await fetch(String(first.relativeUrl))).text()).toBe("clip");
+    backends.vm1 = undefined;
+    hub.fleet.ensure = async (id) => {
+      woken.push(id);
+      return vm.backend;
+    };
+    expect(value(await call("assets.createUrl", { resource })).relativeUrl).not.toBe(first.relativeUrl);
+    expect(woken).toEqual(["vm1"]);
     close();
   });
 
@@ -748,7 +779,7 @@ describe("attachments through VM Bridge", () => {
     vm1.serve(() => new Response("png2", { headers: { "content-type": "image/png" } }));
     const second = String(value(await call("assets.createUrl", { resource })).relativeUrl);
     expect(second).not.toBe(first);
-    expect((await fetch(first)).status).toBe(404);
+    expect(await (await fetch(first)).text()).toBe("png");
     expect(await (await fetch(second)).text()).toBe("png2");
 
     vm1.serve(() => new Response(bytes(10 * 1024 * 1024 + 1), { headers: { "content-type": "image/png" } }));
@@ -756,7 +787,8 @@ describe("attachments through VM Bridge", () => {
     expect(large.relativeUrl).toBe("/api/assets/vm1.payload.signature/image.png");
 
     expect(hub.assets.sweep(Date.now() + 23 * 60 * 60_000)).toBe(0);
-    expect(hub.assets.sweep(Date.now() + 25 * 60 * 60_000)).toBe(1);
+    expect(hub.assets.sweep(Date.now() + 25 * 60 * 60_000)).toBe(2);
+    expect((await fetch(first)).status).toBe(404);
     expect((await fetch(second)).status).toBe(404);
     backends.vm1 = undefined;
     hub.fleet.ensure = async () => vm1.backend;
