@@ -1265,7 +1265,7 @@ export class Rpc {
     const waiting = new AbortController();
     const requestId = String(call.id);
     const interrupted = Promise.withResolvers<undefined>();
-    const release = this.hub.fleet.lease(vmId, { touch: !backend });
+    const release = call.client.access?.level === "view" ? () => {} : this.hub.fleet.lease(vmId, { touch: !backend });
     const cancel = () => {
       release();
       waiting.abort();
@@ -1927,7 +1927,8 @@ export class Rpc {
     const { vmId } = routed;
     check();
 
-    const preview = tag === "projects.readFile" ? this.hub.assets.previewKey(routed.payload, vmId) : undefined;
+    // Capture the authorized checkout before the read. A worktree can change projects while the VM answers.
+    const preview = tag === "projects.readFile" ? this.hub.readPreviewKey(vmId, payload, routed.payload) : undefined;
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
       if (preview) {

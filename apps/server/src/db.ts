@@ -742,6 +742,15 @@ export const migrations = [
   ALTER TABLE kept_images ADD COLUMN thread_id TEXT;
   CREATE INDEX kept_images_thread ON kept_images (thread_id);
   `,
+  // A linked text file can still be requested when its preview failed or expired before the other files.
+  `
+  CREATE TABLE linked_previews (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    PRIMARY KEY (vm_id, key, thread_id)
+  );
+  `,
 ];
 
 /**

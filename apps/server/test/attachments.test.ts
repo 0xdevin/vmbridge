@@ -622,6 +622,109 @@ describe("attachments through VM Bridge", () => {
     close();
   });
 
+  test("a pending CSV read belongs to the project before a worktree changes hands", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { hub, store, call, client, close, woken } = setup(backends);
+    for (const id of ["old", "new"]) {
+      store.insertProject({ id, url: `https://github.com/acme/${id}.git`, branch: "main", title: id, createdAt: 0 });
+      store.addProjectVm(id, "vm1");
+      store.setCheckout(id, "vm1", `/workspace/${id}`);
+    }
+    await hub.fleet.onConnect("vm1", vm.backend);
+    const thread = { id: threadUuid, projectId: "old", worktreePath: "/workspace/wt" };
+    vm.report({ kind: "snapshot", snapshot: { projects: [], threads: [thread] } });
+    const input = { cwd: "/vms/vm1/workspace/wt", relativePath: "results.csv" };
+    const viewer = { ...client, access: { level: "view" as const, projects: ["new"] } };
+    expect(failure(await call("projects.readFile", input, viewer))).toContain("EnvironmentAuthorizationError");
+    const request = vm.backend.request.bind(vm.backend);
+    vm.backend.request = (tag, payload, receive) => {
+      if (tag === "projects.readFile") vm.report({ kind: "thread.updated", thread: { ...thread, projectId: "new" }, location: "active" });
+      return request(tag, payload, receive);
+    };
+    expect(value(await call("projects.readFile", input)).contents).toBe("a,b\n1,2\n");
+    backends.vm1 = undefined;
+    woken.length = 0;
+    expect(failure(await call("projects.readFile", input, viewer))).toContain("asleep");
+    expect(woken).toEqual([]);
+    close();
+  });
+
+  test("reply retention associates a client's cached or in-flight attachment without downloading it again", async () => {
+    const vm = fakeVm();
+    const { hub, close } = setup({ vm1: vm.backend });
+    const file = Promise.withResolvers<Response>();
+    vm.backend.http = () => file.promise;
+    const resource = { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555` };
+    const answer = { relativeUrl: "/api/assets/signed.token/file.pdf" };
+    const first = hub.assets.keep("vm1", resource, answer, vm.backend);
+    const pending = hub.assets.keep("vm1", resource, answer, vm.backend, threadUuid);
+    file.resolve(new Response("pdf"));
+    expect((await pending)?.relativeUrl).toBe((await first)?.relativeUrl);
+    expect(hub.assets.hasReply(threadUuid)).toBe(true);
+    const other = { ...resource, attachmentId: "thread-one-11111111-2222-4333-8444-555555555556" };
+    vm.backend.http = async () => new Response("pdf");
+    const saved = await hub.assets.keep("vm2", other, answer, vm.backend);
+    expect((await hub.assets.keep("vm2", other, answer, vm.backend, "Thread One"))?.relativeUrl).toBe(saved?.relativeUrl);
+    expect(hub.assets.hasReply("Thread One")).toBe(true);
+    close();
+  });
+
+  test("a missing linked text preview can wake on read while unrelated probes cannot", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { hub, store, call, client, close, woken } = setup(backends);
+    store.insertProject({ id: "app", url: "https://github.com/acme/app.git", branch: "main", title: "App", createdAt: 0 });
+    store.addProjectVm("app", "vm1");
+    store.setCheckout("app", "vm1", "/workspace/app");
+    const thread = { id: threadUuid, projectId: "app", worktreePath: "/workspace/wt" };
+    const projection = { thread, messages: [{ role: "assistant", text: "[Movie](movie.mp4) [Notes](notes.txt)" }] };
+    vm.backend.json = async <T>() => ({ projection }) as T;
+    const invoke = vm.backend.call.bind(vm.backend);
+    vm.backend.call = async <T>(tag: string, input: unknown) => {
+      if (tag === "projects.readFile") throw new Error("preview unavailable");
+      return invoke<T>(tag, input);
+    };
+    await hub.fleet.onConnect("vm1", vm.backend);
+    vm.report({ kind: "snapshot", snapshot: { projects: [], threads: [thread] } });
+    await hub.saveBeforeSleep("vm1");
+    expect(hub.assets.hasReply(threadUuid)).toBe(true);
+    backends.vm1 = undefined;
+    store.updateVm("vm1", { state: "sleeping" });
+    hub.fleet.ensure = async (id) => {
+      woken.push(id);
+      return vm.backend;
+    };
+    const input = { cwd: "/vms/vm1/workspace/wt", relativePath: "notes.txt" };
+    const viewer = { ...client, access: { level: "view" as const, projects: null } };
+    expect(failure(await call("projects.readFile", input, viewer))).toContain("asleep");
+    expect(failure(await call("projects.readFile", { ...input, relativePath: "probe.txt" }))).toContain("asleep");
+    expect(woken).toEqual([]);
+    expect(value(await call("projects.readFile", input)).relativePath).toBe("notes.txt");
+    expect(woken).toEqual(["vm1"]);
+    expect(value(await call("projects.readFile", input, viewer)).relativePath).toBe("notes.txt");
+    store.db.run("UPDATE file_previews SET used_at = 0");
+    expect(hub.assets.sweep()).toBe(1);
+    expect(value(await call("projects.readFile", input)).relativePath).toBe("notes.txt");
+    expect(woken).toEqual(["vm1", "vm1"]);
+    close();
+  });
+
+  test("a view-only request for an awake VM's file cannot delay idle sleep", async () => {
+    const vm = fakeVm();
+    const { call, hub, client, close } = setup({ vm1: vm.backend });
+    let leases = 0;
+    hub.fleet.lease = () => {
+      leases++;
+      return () => {};
+    };
+    const resource = { _tag: "media-file", threadId: threadUuid, path: "clip.mp4" };
+    const viewer = { ...client, access: { level: "view" as const, projects: null } };
+    expect(value(await call("assets.createUrl", { resource }, viewer)).relativeUrl).toContain("/kept.");
+    expect(leases).toBe(0);
+    close();
+  });
+
   test("a saved attachment with no disposition can be downloaded while asleep", async () => {
     const vm = fakeVm();
     const backends: Record<string, Backend | undefined> = { vm1: vm.backend };

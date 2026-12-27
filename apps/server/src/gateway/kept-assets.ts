@@ -94,9 +94,9 @@ export class KeptAssets {
     this.db.run("UPDATE kept_images SET key = id, thread_id = NULL WHERE key = ? AND (? IS NULL OR revision IS NOT ?)", key, exceptRevision, exceptRevision);
   }
 
-  keep(vmId: string, resource: Wire, answer: Wire, backend: Pick<Backend, "http">, threadId?: string): Promise<Wire | undefined> {
+  async keep(vmId: string, resource: Wire, answer: Wire, backend: Pick<Backend, "http">, threadId?: string): Promise<Wire | undefined> {
     const key = KeptAssets.key(resource, vmId);
-    if (!key) return Promise.resolve(undefined);
+    if (!key) return undefined;
     const revision = typeof answer.fileRevision === "string" ? answer.fileRevision : null;
     // A download and a preview can have different headers, but must agree on the revision.
     if (!KeptAssets.fixed(resource)) {
@@ -105,17 +105,29 @@ export class KeptAssets {
       if (other) this.forget(other, revision);
     }
     const kept = this.db.one<Kept>("SELECT revision FROM kept_images WHERE key = ?", key);
-    if (kept && kept.revision === revision && (revision !== null || KeptAssets.fixed(resource))) return Promise.resolve(this.answer(key));
+    if (kept && kept.revision === revision && (revision !== null || KeptAssets.fixed(resource))) {
+      if (threadId) this.associate(key, threadId);
+      return this.answer(key);
+    }
     // A changed file that is now too large or unreadable must not bring back an older version during sleep.
     if (kept) this.forget(key);
     const pending = this.fetching.get(key);
-    if (pending?.revision === revision) return pending.result;
+    if (pending?.revision === revision) {
+      const saved = await pending.result;
+      if (saved && threadId) this.associate(key, threadId);
+      return saved;
+    }
     const current = () => this.fetching.get(key)?.result === result;
     const result: Promise<Wire | undefined> = this.fetch(key, revision, answer, backend, current, threadId ?? str(resource.threadId)).finally(() => {
       if (current()) this.fetching.delete(key);
     });
     this.fetching.set(key, { revision, result });
     return result;
+  }
+
+  /** A device can start an attachment download before the reply identifies its thread. */
+  private associate(key: string, threadId: string) {
+    this.db.run("UPDATE kept_images SET thread_id = ? WHERE key = ? AND thread_id IS NULL", threadId, key);
   }
 
   private async fetch(key: string, revision: string | null, answer: Wire, backend: Pick<Backend, "http">, current: () => boolean, threadId?: string) {
@@ -213,13 +225,23 @@ export class KeptAssets {
   }
 
   /** Most projects.readFile calls are probes. Only remember text an agent linked, or delimited sheets. */
-  previewKey(input: Wire, vmId?: string) {
+  previewKey(input: Wire, projectId: string | undefined, vmId?: string) {
     if (input.allowMissing || input.encoding || typeof input.relativePath !== "string") return undefined;
     const cwd = str(input.cwd);
     const path = input.relativePath;
-    const key = JSON.stringify([cwd, cwd && path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path]);
-    if (vmId && !/\.[ct]sv$/i.test(path) && !this.db.one("SELECT 1 FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key)) return undefined;
+    const key = JSON.stringify([projectId, cwd, cwd && path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path]);
+    if (
+      vmId &&
+      !/\.[ct]sv$/i.test(path) &&
+      !this.db.one("SELECT 1 FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key) &&
+      !this.db.one("SELECT 1 FROM linked_previews WHERE vm_id = ? AND key = ? LIMIT 1", vmId, key)
+    )
+      return undefined;
     return key;
+  }
+
+  linkPreview(vmId: string, key: string, threadId: string) {
+    this.db.run("INSERT OR IGNORE INTO linked_previews (vm_id, key, thread_id) VALUES (?, ?, ?)", vmId, key, threadId);
   }
 
   preview(vmId: string, key: string) {
@@ -247,7 +269,10 @@ export class KeptAssets {
 
   sweep(now = Date.now()) {
     const previews = this.db.run("DELETE FROM file_previews WHERE used_at < ?", now - keepMs);
-    return previews + this.db.run("DELETE FROM kept_images WHERE used_at < ?", now - keepMs);
+    const files = this.db.run("DELETE FROM kept_images WHERE used_at < ?", now - keepMs);
+    // Once a thread has no files, opening it already starts a wake.
+    this.db.run("DELETE FROM linked_previews WHERE NOT EXISTS (SELECT 1 FROM kept_images WHERE thread_id = linked_previews.thread_id)");
+    return previews + files;
   }
 }
 

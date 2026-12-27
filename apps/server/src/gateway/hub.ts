@@ -2269,6 +2269,13 @@ export class Hub extends EventEmitter<HubEvents> {
     if (value.thread.projectId && value.thread.projectId !== projectId) return;
     const files = replyFiles(value, threadId, cwd, str(row.latestRunId));
     if (!files.length) return;
+    // Register links before starting transfers. A timeout or a failed URL must not strand the text viewer.
+    for (const file of files) {
+      const path = str(file.path);
+      if (!cwd || !path || file.disposition !== "attachment") continue;
+      const key = this.assets.previewKey({ cwd, relativePath: path }, projectId);
+      if (key) this.assets.linkPreview(vmId, key, threadId);
+    }
     const previous = this.savingFiles.get(vmId) ?? Promise.resolve();
     const deadline = Date.now() + 60_000;
     const saving = previous.then(async () => {
@@ -2308,6 +2315,17 @@ export class Hub extends EventEmitter<HubEvents> {
     return { ...native, path: path.replace(/(^|\/)\.\//g, "$1"), projectId: str(row?.projectId), workspaceRoot: cwd ?? undefined };
   }
 
+  readPreviewKey(vmId: string, input: Wire, native: Wire) {
+    const cwd = str(input.cwd);
+    if (!cwd) return;
+    const checkout = this.checkoutAt(cwd, vmId);
+    // Scratch and local projects may have no catalog entry.
+    const projectId = checkout?.project.id
+      ?? str(this.vmThreads(vmId).find((row) => row.worktreePath === native.cwd)?.projectId)
+      ?? this.shells.get(vmId)?.projects?.find((row) => row.workspaceRoot === native.cwd)?.id;
+    return this.assets.previewKey(native, projectId, vmId);
+  }
+
   private async keepReplyFile(backend: Backend, vmId: string, threadId: string, cwd: string | undefined, projectId: string | undefined, resource: Wire) {
     const attachment = str(resource.attachmentId);
     if (attachment && !this.attachmentThreads(attachment).includes(threadId)) return;
@@ -2324,7 +2342,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const path = str(resource.path);
     if (cwd && path && resource.disposition === "attachment") {
       const input = { cwd, relativePath: path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path };
-      const key = this.assets.previewKey(input);
+      const key = this.assets.previewKey(input, projectId);
       if (key) {
         const value = await backend.call<Wire>("projects.readFile", input, 10_000).catch(() => undefined);
         this.assets.keepPreview(vmId, key, value);
