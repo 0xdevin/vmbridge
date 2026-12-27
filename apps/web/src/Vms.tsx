@@ -205,6 +205,7 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
         // One panel for every VM: picking another changes what is in it, and the panel stays.
         <aside
           ref={panel}
+          data-command-focus={vm ? "" : undefined}
           tabIndex={-1}
           aria-label={vmTitle(details.shown, overview.projects)}
           inert={details.leaving}

@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
-import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
-import { Analytics01Icon, Cancel01Icon, File01Icon, FlowConnectionIcon, Logout01Icon, MagicWand01Icon, Settings01Icon, UserAccountIcon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { Cancel01Icon, Logout01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -21,40 +20,12 @@ import { MoveDialog } from "./MoveVm.tsx";
 import { Reveal, shake, Swap, transition } from "./motion.tsx";
 import { boxStyle, NavIndicator, useSlidingNav } from "./nav.tsx";
 import { Onboarding } from "./Onboarding.tsx";
-import { Settings, type SettingsTab } from "./Settings.tsx";
+import { Settings } from "./Settings.tsx";
 import { Skills } from "./Skills.tsx";
-import { Usage, type UsageTab } from "./Usage.tsx";
-import { VmMenu } from "./VmMenu.tsx";
+import { Usage } from "./Usage.tsx";
+import { CommandMenu } from "./CommandMenu.tsx";
+import { useView, views, type View } from "./navigation.tsx";
 import { Vms } from "./Vms.tsx";
-
-const views = [
-  { id: "canvas", label: "VMs", icon: FlowConnectionIcon },
-  { id: "logs", label: "Logs", icon: File01Icon },
-  { id: "usage", label: "Usage", icon: Analytics01Icon },
-  { id: "accounts", label: "Accounts", icon: UserAccountIcon },
-  { id: "skills", label: "Skills", icon: MagicWand01Icon },
-  { id: "settings", label: "Settings", icon: Settings01Icon },
-] as const satisfies readonly { id: string; label: string; icon: IconSvgElement }[];
-
-type View = (typeof views)[number]["id"];
-
-/** Tabs that other pages link straight to. */
-interface ViewTabs {
-  usage: UsageTab;
-  settings: SettingsTab;
-}
-
-type Place = { [V in View]: { view: V; tab?: V extends keyof ViewTabs ? ViewTabs[V] : never; vm?: V extends "canvas" ? string : never } }[View];
-
-/**
- * The view, its page's tab and the open VM (see Vms.tsx) live in the URL so a reload keeps your place. A new view starts on its first tab unless the link names one.
- * Links from before pages were merged are rewritten in main.tsx.
- */
-function useView() {
-  // `q` is the search in Logs, which a link can fill in (see VmLogsLink). It does not outlast the visit.
-  const [{ view, tab }, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, q: parseAsString, vm: parseAsString });
-  return [view, tab, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: null, vm: next.vm ?? null })] as const;
-}
 
 interface AuthState {
   authenticated: boolean;
@@ -130,7 +101,8 @@ const dismissedConnectionKey = "vmbridge.dismissed-connection";
 
 function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
   const { overview, traffic, online } = useLive();
-  const [chosen, tab, go] = useView();
+  const [route, go] = useView();
+  const { view: chosen, tab } = route;
   const view: View = chosen ?? (overview && !overview.setup.provider ? "accounts" : "canvas");
   const setupDone = overview && overview.setup.provider && overview.setup.github && overview.setup.agents;
   const current = views.find((entry) => entry.id === view)!;
@@ -176,7 +148,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
           <Swap on={online}>{online ? "Live" : "Reconnecting"}</Swap>
         </div>
       </header>
-      {overview && <VmMenu overview={overview} onOpen={(vm) => go({ view: "canvas", vm })} />}
+      {overview && <CommandMenu key={overview.bridge.id} overview={overview} route={{ ...route, view }} onGo={go} />}
       {overview && <MoveDialog overview={overview} />}
       <Reveal>{overview && overview.budget.level !== "ok" && <BudgetBanner budget={overview.budget} onView={() => go({ view: "usage", tab: "costs" })} />}</Reveal>
 
@@ -220,7 +192,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
               </div>
             )}
           </Reveal>
-          <main className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background [view-transition-name:panel]">
+          <main tabIndex={-1} aria-label={current.label} className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background [view-transition-name:panel]">
             {overview && (
               <Arrive key={view} view={view}>
                 {view === "canvas" && <Vms overview={overview} traffic={traffic} onPair={() => go({ view: "settings", tab: "devices" })} />}
