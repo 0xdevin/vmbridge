@@ -306,7 +306,7 @@ async function main() {
       host: { type: "string" },
       port: { type: "string" },
       check: { type: "boolean" },
-      update: { type: "boolean" },
+      update: { type: "string" },
       create: { type: "boolean" },
       from: { type: "string" },
       project: { type: "string" },
@@ -348,9 +348,12 @@ async function main() {
     case "stop":
       return stop();
     case "update":
+      // The background service downloads and installs in two steps (see updateFromDashboard).
+      if (subcommand === "download" && positionals[2]) return (await import("./update.ts")).downloadProgram(positionals[2]);
+      if (subcommand === "install" && positionals[2]) return (await import("./update.ts")).installProgram(positionals[2]);
       return (await import("./update.ts")).update({ check: values.check === true });
     case "menubar":
-      return (await import("./menubar.ts")).menubar({ update: values.update === true });
+      return (await import("./menubar.ts")).menubar({ update: values.update });
     case "backup":
       return (await import("./backup.ts")).backup(subcommand);
     case "mcp":

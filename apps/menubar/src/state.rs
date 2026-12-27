@@ -27,6 +27,7 @@ const TOAST_MS: i64 = 4_000;
 const WOKE_MS: i64 = 3_000;
 /// How long a notice stays at the top of the panel when nothing newer replaces it.
 const NOTICE_MS: i64 = 30 * 60_000;
+const UPDATE_RETRY_MS: i64 = 30 * 60_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -97,6 +98,11 @@ impl Server {
 
     pub fn local(&self) -> bool {
         self.origin == LOCAL
+    }
+
+    /// Whether it is reached at an address only this Mac has, on any port.
+    pub fn loopback(&self) -> bool {
+        client::loopback(client::host(&self.origin))
     }
 
     #[cfg(debug_assertions)]
@@ -214,8 +220,8 @@ pub struct State {
     pub pairing: Option<PairingUrl>,
     pub permission: Permission,
     asked: bool,
-    /// The app was asked to update itself since it started. A failure waits for the next start.
-    updated: bool,
+    /// When the app may next be asked to update itself, so a failure is not tried again on every change.
+    next_update: i64,
     pub opens_at_login: bool,
     /// Whether the panel shows.
     pub open: bool,
@@ -255,7 +261,7 @@ impl State {
             pairing: None,
             permission: Permission::NotDetermined,
             asked: false,
-            updated: false,
+            next_update: 0,
             opens_at_login: false,
             open: false,
             room: crate::ui::SIZE.1,
@@ -390,17 +396,14 @@ impl State {
         let Some(overview) = &self.servers[index].overview else { return };
         let version = overview.bridge.version.clone();
         // One on this Mac updates the app together with itself.
-        let here = self.servers.iter().any(|server| server.local() && server.overview.is_some());
-        if here || self.updated || !updater::newer(&version, self.saved.up_to_date_with().as_deref()) {
+        let here = self.servers.iter().any(|server| server.local() && server.status == Status::Online);
+        if here || now_ms() < self.next_update || !updater::newer(&version, self.saved.up_to_date_with().as_deref()) {
             return;
         }
-        self.updated = true;
+        self.next_update = now_ms() + UPDATE_RETRY_MS;
         std::thread::spawn(move || {
-            if updater::run() {
-                app.update(move |state, _| {
-                    state.saved.set_up_to_date_with(&version);
-                    state.updated = false;
-                });
+            if updater::run(&version) {
+                app.update(move |state, _| state.saved.set_up_to_date_with(&version));
             }
         });
     }
@@ -866,6 +869,13 @@ mod tests {
         };
         assert_eq!(overview(json!({ "version": "2.0.0" })), (Tab::Settings, 1));
         assert_eq!(overview(Value::Null), (Tab::Settings, 0));
+    }
+
+    #[test]
+    fn a_vm_bridge_on_this_mac_is_known_on_any_port() {
+        let loopback = |origin: &str| Server::new(origin.into()).loopback();
+        assert!(loopback(LOCAL) && loopback("http://127.0.0.1:4000") && loopback("http://localhost:4000"));
+        assert!(!loopback("https://vm.example.com") && !loopback("http://192.168.1.4:3774"));
     }
 
     #[test]

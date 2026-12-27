@@ -30,7 +30,7 @@ function Release({ bridge: { version, update }, automatic }: { bridge: Overview[
     if (!checked) throw new Error("Could not check for updates. Try again in a minute.");
     if (!available) toast.success("VM Bridge is up to date.");
   };
-  const error = check.error ?? install.error ?? (update?.installing ? null : update?.error);
+  const error = update ? (install.error ?? (update.installing ? null : update.error)) : check.error;
   return (
     <Section title="VM Bridge">
       <Item variant="outline">

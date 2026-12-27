@@ -13,16 +13,17 @@ export interface UpdatesDeps {
   fleet: Pick<Fleet, "emit" | "listenerCount" | "leased" | "moving">;
   release: Pick<ReturnType<typeof releaseCheck>, "available" | "refresh">;
   how: BridgeUpdate["how"];
-  /** Installs the latest release. When it works, this process is stopped before it settles. Null where VM Bridge can't. */
-  install: (() => Promise<void>) | null;
+  /**
+   * Installs `version`. When it works, this process is stopped before it settles. It settles with nothing installed when
+   * `ready` is false once the download is done. Null where VM Bridge can't.
+   */
+  install: ((version: string, ready: () => boolean) => Promise<void>) | null;
 }
 
 export class Updates {
   /** An install is running. Another one asked for meanwhile does nothing. */
   private installing = false;
-  private error: string | null = null;
-  /** After a failure, such as no internet, automatic updates wait until then. */
-  private retryAt = 0;
+  private failed: { version: string; error: string; at: number } | null = null;
 
   constructor(private readonly deps: UpdatesDeps) {}
 
@@ -34,7 +35,7 @@ export class Updates {
   status(): BridgeUpdate | null {
     const version = this.deps.release.available();
     if (!version) return null;
-    return { version, how: this.deps.how, installing: this.installing, error: this.error ?? this.undone(version) };
+    return { version, how: this.deps.how, installing: this.installing, error: this.failure(version)?.error ?? this.undone(version) };
   }
 
   /** Looks for a newer release now. False when GitHub could not be asked. */
@@ -43,16 +44,17 @@ export class Updates {
   }
 
   /** False when there is nothing to install, or VM Bridge can't. */
-  install() {
+  install({ automatic = false } = {}) {
     const { fleet, release, install } = this.deps;
-    if (!install || !release.available()) return false;
+    const version = release.available();
+    if (!install || !version) return false;
     if (this.installing) return true;
     this.installing = true;
-    this.error = null;
-    void install()
+    this.failed = null;
+    // Work can start while the release downloads.
+    void install(version, () => !automatic || this.quiet())
       .catch((error) => {
-        this.error = error instanceof Error ? error.message : String(error);
-        this.retryAt = Date.now() + releaseCheckMs;
+        this.failed = { version, error: error instanceof Error ? error.message : String(error), at: Date.now() };
       })
       .finally(() => {
         this.installing = false;
@@ -70,8 +72,10 @@ export class Updates {
       this.notify();
       const version = this.deps.release.available();
       // A release that did not start here would not start the next time either. The Update button still tries it.
-      if (!version || !this.automatic || this.undone(version) || Date.now() < this.retryAt || !this.quiet()) return;
-      this.install();
+      if (!version || !this.automatic || this.undone(version) || !this.quiet()) return;
+      // After a failure, such as no internet, it waits as long as between two checks.
+      if (Date.now() - (this.failure(version)?.at ?? 0) < releaseCheckMs) return;
+      this.install({ automatic: true });
     },
   };
 
@@ -96,6 +100,11 @@ export class Updates {
     if (this.automatic) return "It installs by itself once no command or terminal is running.";
     if (this.deps.how === "command") return "Run `vmbridge update` to install it.";
     return "Open VM Bridge to update.";
+  }
+
+  /** The last install, if it was of `version` and failed. */
+  private failure(version: string) {
+    return this.failed?.version === version ? this.failed : null;
   }
 
   /** Why an update to `version` was undone. That restarted VM Bridge, so the reason comes from the database. */

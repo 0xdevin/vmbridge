@@ -8,7 +8,7 @@ import { copyDatabase } from "../../server/src/bun/backups.ts";
 import { freePort } from "../../server/test/free-port.ts";
 import { runningPid } from "../src/process.ts";
 import { previousPath, undoUpdate } from "../src/undo.ts";
-import { restart } from "../src/update.ts";
+import { oneAtATime, restart } from "../src/update.ts";
 
 let dir: string;
 let program: string;
@@ -124,4 +124,16 @@ test("a copy made while the old version still ran does not go back, since that v
   undo(Date.now() - 60_000)();
   expect(readFileSync(program, "utf8")).toBe("old");
   expect(database().changed).toBe(false);
+});
+
+test("a second update does not start while one runs, and one that was killed does not block the next", async () => {
+  await oneAtATime(program, async () => {
+    await expect(oneAtATime(program, async () => {})).rejects.toThrow("Another update is running.");
+  });
+  // This process id is higher than any system gives out.
+  writeFileSync(`${program}.updating`, "99999999");
+  let ran = false;
+  await oneAtATime(program, async () => void (ran = true));
+  expect(ran).toBe(true);
+  expect(existsSync(`${program}.updating`)).toBe(false);
 });

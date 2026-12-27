@@ -48,7 +48,7 @@ import type { Store } from "./store.ts";
 import { CloudflareTunnel, requestOrigin } from "./bun/tunnel.ts";
 import { gzipJson } from "./bun/compress.ts";
 import { releaseCheck } from "./release.ts";
-import { Updates } from "./updates.ts";
+import { Updates, type UpdatesDeps } from "./updates.ts";
 import type { Viewer } from "./gateway/relay.ts";
 
 /** A T3 client's RPC socket, or a relayed stream's: a preview tab's or a dev server's. */
@@ -184,7 +184,7 @@ export interface StartOptions {
    * Installs the latest release and restarts VM Bridge on it, for the dashboard's Update button. It rejects when the
    * install fails; when it works, this process is stopped before it settles. Without it the dashboard shows the command.
    */
-  installUpdate?: () => Promise<void>;
+  installUpdate?: NonNullable<UpdatesDeps["install"]>;
   /** The menu bar app on this Mac, for the dashboard to install. */
   menubar?: MenubarInstall;
   /** Fail when VM Bridge does not listen this long after its database is ready. Without it a start may take any time. */

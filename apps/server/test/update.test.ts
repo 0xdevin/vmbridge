@@ -147,6 +147,23 @@ test("an automatic update waits until a restart cuts nothing off", async () => {
   expect(state.installs).toBe(1);
 });
 
+test("work that starts while an automatic update downloads puts it off, but not one asked for", async () => {
+  const installed: string[] = [];
+  const { notices, state, updates } = updatesWith({
+    install: async (version, ready) => {
+      state.leased = true;
+      if (ready()) installed.push(version);
+    },
+  });
+  await updates.job.run();
+  await Bun.sleep(1);
+  expect(installed).toEqual([]);
+  expect(updates.status()).toMatchObject({ installing: false, error: null });
+  expect(notices).toHaveLength(1);
+  updates.install();
+  expect(installed).toEqual(["2.0.0"]);
+});
+
 test("an automatic update never runs when turned off, nor for a release that was undone", async () => {
   const { settings, state, updates } = updatesWith();
   settings.set("autoUpdate", false);
@@ -163,7 +180,7 @@ test("an automatic update never runs when turned off, nor for a release that was
 
 test("a failed automatic update is told once and not tried again every minute", async () => {
   let installs = 0;
-  const { notices, updates } = updatesWith({
+  const { notices, state, updates } = updatesWith({
     install: async () => {
       installs++;
       throw new Error("No internet.");
@@ -178,6 +195,13 @@ test("a failed automatic update is told once and not tried again every minute", 
     { tag: "update", title: "VM Bridge 2.0.0 is available", body: "It installs by itself once no command or terminal is running." },
     { tag: "update", title: "VM Bridge 2.0.0 was not installed", body: "No internet." },
   ]);
+  // The next release has not failed, and does not wait for the one that did.
+  state.available = "2.1.0";
+  expect(updates.status()).toMatchObject({ version: "2.1.0", error: null });
+  await updates.job.run();
+  await Bun.sleep(1);
+  expect(installs).toBe(2);
+  expect(notices.slice(2).map(({ title }) => title)).toEqual(["VM Bridge 2.1.0 is available", "VM Bridge 2.1.0 was not installed"]);
 });
 
 test("each release is told once, as soon as someone can see it", async () => {

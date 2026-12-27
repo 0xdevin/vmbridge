@@ -60,7 +60,7 @@ fn line(device: &Device, failing: Option<&str>, now: i64) -> El {
 fn pair(state: &State) -> El {
     let content =
         match &state.pairing {
-            Some(link) => paired(link, state.server().local()),
+            Some(link) => paired(link, state.server().loopback()),
             None => {
                 let named = !state.fields.device.text.trim().is_empty();
                 let name = field(
@@ -80,7 +80,7 @@ fn pair(state: &State) -> El {
     kit::section("Pair a device", None, content)
 }
 
-/// `here`: VM Bridge runs on this Mac.
+/// `here`: this Mac reaches VM Bridge at a local address.
 fn paired(link: &PairingUrl, here: bool) -> El {
     let url = link.url.clone();
     let copy = button("pairing-copy", "Copy link", Some(&icons::COPY), Look::Outline, true, move |state: &mut State, tx: &mut Tx| {

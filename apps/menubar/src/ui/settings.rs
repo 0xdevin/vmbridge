@@ -158,10 +158,9 @@ fn bridge(state: &State, overview: &Overview) -> El {
         lines.push(setting("Check for updates", None, check));
     }
     if let Some(on) = overview.settings.auto_update {
-        let flip = switch("auto-update", "Update automatically", on, move |state, _| {
+        lines.push(toggle("auto-update", "Update automatically", None, on, move |state, _| {
             state.call(Call::put("/settings", json!({ "autoUpdate": !on })))
-        });
-        lines.push(setting("Update automatically", None, flip));
+        }));
     }
     let buttons = row()
         .padding(12.0)

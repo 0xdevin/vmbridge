@@ -23,7 +23,7 @@ export function localAddress() {
 /** Asks a running VM Bridge to stop quickly because another one starts right after it (see `start().stop`). */
 export const restartSignal = "SIGUSR2";
 
-const alive = (pid: number) => {
+export const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
     return true;
@@ -36,7 +36,7 @@ const alive = (pid: number) => {
  * Whether the process is VM Bridge: the release binary, or Bun running it from source. A pid file left by a VM Bridge
  * that was killed can name a process that got the same pid later, which must not be signalled.
  */
-function isVmBridge(pid: number) {
+export function isVmBridge(pid: number) {
   const command = Bun.spawnSync(["ps", "-p", String(pid), "-o", "comm="], { env: childEnv() }).stdout.toString().trim();
   return /^(vmbridge|vb|bun)/.test(basename(command));
 }
