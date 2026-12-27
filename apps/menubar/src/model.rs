@@ -69,6 +69,8 @@ pub enum CapyState {
 pub struct Bridge {
     pub version: String,
     pub update: Option<Update>,
+    /// A restart changes its public address, so it does not update by itself.
+    pub temporary_address: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -135,6 +137,8 @@ pub struct AgentProfile {
 pub struct Settings {
     pub machine_name: String,
     pub idle_minutes: u32,
+    /// VM Bridge installs new releases by itself. None where it can't.
+    pub auto_update: Option<bool>,
 }
 
 /// T3 keeps reaching VM Bridge but never connects.
@@ -489,11 +493,14 @@ pub struct Traffic {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Notice {
-    /// Notices with the same tag replace each other. A VM's use its id.
+    /// Notices with the same tag replace each other. A VM's use its id, and a new release's `UPDATE`.
     pub tag: String,
     pub title: String,
     pub body: String,
 }
+
+/// The tag of notices about a new release of VM Bridge.
+pub const UPDATE: &str = "update";
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]

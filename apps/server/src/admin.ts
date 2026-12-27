@@ -19,7 +19,6 @@ import {
   type UsageReport,
   type VmInfo,
   type VmSize,
-  type BridgeUpdate,
   type OpenCodeConnection,
   type BoatOutcome,
   type AccessAction,
@@ -60,6 +59,7 @@ import { McpError, type McpServers } from "./mcp/servers.ts";
 import { MoveRefused, type Moves } from "./moves.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
+import type { Updates } from "./updates.ts";
 import { hoursElsewhere, type Usage } from "./usage.ts";
 import { asleepDiskOnly, priceIs, pricedSizes } from "./pricing.ts";
 import { usualWake } from "./wake-times.ts";
@@ -92,14 +92,21 @@ export interface RequestOrigin {
   secure: boolean;
 }
 
+/** The menu bar app on the Mac VM Bridge runs on. */
+export interface MenubarInstall {
+  installed(): boolean;
+  /** Installs and opens it. */
+  install(): Promise<void>;
+}
+
 export interface AdminDeps {
   version: string;
   startedAt: number;
   network: BridgeNetwork;
   /** Where the dashboard password is set instead of the dashboard, such as a Worker's secret. Null when it can be changed here. */
   passwordSource: string | null;
-  /** A newer VM Bridge release, or null, how this runtime moves to it, and the install the Update button runs, if it has one. */
-  update: { available: () => string | null; check: (() => Promise<void>) | null; how: BridgeUpdate["how"]; install: (() => Promise<void>) | null };
+  updates: Updates;
+  menubar: MenubarInstall | null;
   settings: Settings;
   secrets: Secrets;
   store: Store;
@@ -198,9 +205,8 @@ function timeRange(request: Request) {
  * VM Bridge makes for clients to copy, such as pairing links and OpenCode passwords.
  */
 export class Admin {
-  /** The dashboard's install of a new release is running. A second Update click while it runs does nothing. */
-  private installing = false;
-  private installError: string | null = null;
+  /** The dashboard's install of the menu bar app: whether it runs, and why the last one failed. */
+  private menubarInstall: { installing: boolean; error: string | null } = { installing: false, error: null };
   /** Values of environment variables removed in the last seconds, for Undo. In memory alone, and never in a response. */
   private readonly removedEnv = new Map<string, { value: string }>();
   /** Event streams of the menu bar app on this machine that take care of notices: it shows them, or the user turned them off there. */
@@ -303,24 +309,24 @@ export class Admin {
     }
     if (path === "/overview" && method === "GET") return json(this.overview());
     if (path === "/update/check" && method === "POST") {
-      await this.deps.update.check?.();
-      return json({ ok: true });
+      return json({ checked: await this.deps.updates.check(), available: this.deps.updates.status()?.version ?? null });
     }
     if (path === "/update" && method === "POST") {
-      const { install, available } = this.deps.update;
-      if (!install || !available()) throw new BadRequest("There is no update to install from the dashboard.");
-      if (!this.installing) {
-        this.installing = true;
-        this.installError = null;
-        // When the install works, VM Bridge restarts on the new release before this settles.
-        void install()
-          .catch((error) => {
-            this.installError = message(error);
-          })
-          .finally(() => {
-            this.installing = false;
-            fleet.emit("changed");
-          });
+      if (!this.deps.updates.install()) throw new BadRequest("There is no update to install from the dashboard.");
+      return json({ ok: true }, 202);
+    }
+    if (path === "/menubar" && method === "POST") {
+      const { menubar } = this.deps;
+      if (!menubar) throw new BadRequest("VM Bridge can't install the menu bar app from here.");
+      if (!this.menubarInstall.installing) {
+        this.menubarInstall = { installing: true, error: null };
+        void menubar
+          .install()
+          .then(
+            () => (this.menubarInstall = { installing: false, error: null }),
+            (error) => (this.menubarInstall = { installing: false, error: message(error) }),
+          )
+          .finally(() => fleet.emit("changed"));
         fleet.emit("changed");
       }
       return json({ ok: true }, 202);
@@ -420,7 +426,10 @@ export class Admin {
       }
       const changed = await this.deps.network.change(id, input);
       if (changed && id === "cloudflare" && (input.token === null || input.token)) note(input.token ? "secret-changed" : "secret-removed", "Cloudflare Tunnel token");
-      return changed ? json(changed) : json({ error: "Not found." }, 404);
+      if (!changed) return json({ error: "Not found." }, 404);
+      // The overview says whether the address is temporary.
+      fleet.emit("changed");
+      return json(changed);
     }
 
     if (path === "/capy" && this.deps.capy) {
@@ -864,6 +873,11 @@ export class Admin {
         if (!hub.fleetLinks) throw new BadRequest("VM Bridge cannot link VMs here.");
         hub.fleetLinks.set(level);
       }
+      if (input.autoUpdate !== undefined) {
+        if (typeof input.autoUpdate !== "boolean") throw new BadRequest("Turn automatic updates on or off.");
+        if (this.deps.updates.automatic === null) throw new BadRequest("VM Bridge can't update itself here.");
+        settings.set("autoUpdate", input.autoUpdate);
+      }
       if (input.machineName !== undefined) {
         const name = machineName(text(input.machineName, "The machine name"));
         if (!name) throw new BadRequest(`Keep the machine name to ${machineNameMaxLength} characters.`);
@@ -1253,15 +1267,6 @@ export class Admin {
     this.deps.hub.emit("config");
   }
 
-  private availableUpdate(): BridgeUpdate | null {
-    const version = this.deps.update.available();
-    if (!version) return null;
-    // An update that was undone restarted VM Bridge, so its reason comes from the database.
-    const undone = this.deps.settings.get("failedUpdate");
-    const error = this.installError ?? (undone?.version === version ? undone.reason : null);
-    return { version, how: this.deps.update.how, installing: this.installing, error };
-  }
-
   overview(): Overview {
     const { settings, secrets, store, fleet, hub, clients, gateway, auth } = this.deps;
     const defaultProvider = settings.get("defaultProvider");
@@ -1379,7 +1384,7 @@ export class Admin {
         };
       });
     return {
-      bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.availableUpdate() },
+      bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.deps.updates.status(), temporaryAddress: this.deps.updates.temporaryAddress, menubar: this.deps.menubar && { installed: this.deps.menubar.installed(), ...this.menubarInstall } },
       setup: {
         provider: Boolean(defaultProvider),
         github: secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active,
@@ -1405,6 +1410,7 @@ export class Admin {
         t3Version: settings.get("t3Version"),
         agentFeedback: settings.get("agentFeedback"),
         fleetAccess: hub.fleetLinks ? settings.get("fleetAccess") : null,
+        autoUpdate: this.deps.updates.automatic,
       },
       clients: clients.list(gateway.connected()),
       connectTrouble: gateway.connectTrouble(),

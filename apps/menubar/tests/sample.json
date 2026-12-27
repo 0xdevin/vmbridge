@@ -15,7 +15,7 @@
       { "id": "a3", "agent": "claude", "method": "auth-token", "name": "Claude, work", "detail": "https://gateway.example.com", "inUse": false, "error": null }
     ],
     "env": ["DATABASE_URL", "NPM_TOKEN", "OPENAI_API_KEY", "SENTRY_AUTH_TOKEN"],
-    "settings": { "machineName": "VM Bridge", "vmSizes": {}, "idleMinutes": 15, "t3Version": null, "agentFeedback": "off" },
+    "settings": { "machineName": "VM Bridge", "vmSizes": {}, "idleMinutes": 15, "t3Version": null, "agentFeedback": "off", "autoUpdate": true },
     "clients": [
       { "id": "c1", "name": "MacBook Air", "createdAt": -2592000000, "lastConnectedAt": -60000, "connected": true },
       { "id": "c2", "name": "Mac mini", "createdAt": -5184000000, "lastConnectedAt": -60000, "connected": true },

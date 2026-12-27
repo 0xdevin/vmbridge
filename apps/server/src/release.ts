@@ -73,13 +73,20 @@ export function releaseCheck(settings: Settings, current: string, changed: () =>
   };
   // Tabs can open or regain focus together. Share the check, including when GitHub is unreachable.
   let nextCheck = 0;
-  const refresh = async () => {
-    if (Date.now() < nextCheck) return;
+  let checked = Promise.resolve(false);
+  /** False when GitHub could not be asked. */
+  const refresh = () => {
+    if (Date.now() < nextCheck) return checked;
     nextCheck = Date.now() + 10_000;
+    checked = ask();
+    return checked;
+  };
+  const ask = async () => {
     const latest = await dashboardVersion(fetcher).catch(() => null);
     // A redirect can announce a newer release. Only the API can withdraw one or advance its check time.
     const saved = settings.get("latestRelease");
     if (latest && isNewer(latest, saved?.version ?? current)) save(latest, saved?.checkedAt ?? 0);
+    return latest !== null;
   };
   // Keep the menu bar app up to date even when the dashboard is closed.
   const job: Job = {

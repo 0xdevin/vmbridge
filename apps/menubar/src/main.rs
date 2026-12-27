@@ -9,7 +9,9 @@ mod saved;
 #[cfg(debug_assertions)]
 mod scenes;
 mod state;
+mod t3;
 mod ui;
+mod updater;
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -64,8 +66,8 @@ fn main() {
         let (server, vm) = (click.get("server").unwrap_or_default().to_owned(), click.get("vm").unwrap_or_default().to_owned());
         // Clicks may arrive on any thread, and the panel is placed from the main one.
         let (app, tray) = (clicked.clone(), clicked_tray.clone());
-        clicked.update(move |state, _| {
-            state.show_notice(&server, &vm);
+        clicked.update(move |state, tx| {
+            state.show_notice(&server, &vm, tx);
             open(&app, &tray);
         });
     });

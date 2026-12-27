@@ -24,9 +24,9 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { useAction } from "@/hooks/use-action";
-import { accessLabel, failingReason, sinceText } from "@/lib/devices";
+import { accessLabel, failingReason, sinceText, t3PairLink } from "@/lib/devices";
 import { Access } from "./Access.tsx";
-import { ago, api, useTick } from "./api.ts";
+import { ago, api, loopback, useTick } from "./api.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { Row, useList } from "./motion.tsx";
 import { Section } from "./Page.tsx";
@@ -229,7 +229,7 @@ export function PairingLinks({ created }: { created: CreatedPairing }) {
   return (
     <div className="rise flex flex-col gap-4 rounded-xl border p-4">
       <FieldDescription>
-        Link for <span className="text-foreground">{created.link.name}</span>. Works once, for 15 minutes. Scan it with T3 Code, or copy it into a remote environment.
+        Link for <span className="text-foreground">{created.link.name}</span>. Works once, for 15 minutes. Open it in T3 Code, scan it, or copy it into a remote environment.
       </FieldDescription>
       <div className="flex flex-col gap-5 sm:flex-row">
         <RadioGroup value={selected} onValueChange={setSelected} aria-label="Address" className="min-w-0 flex-1 content-start gap-1.5">
@@ -259,9 +259,16 @@ export function PairingLinks({ created }: { created: CreatedPairing }) {
         )}
       </div>
       {url && (
-        <div className="flex items-center gap-2 rounded-lg border bg-muted/30 py-1 pr-1 pl-3">
-          <code className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{url.url}</code>
-          <CopyButton value={url.url} label="Copy link" />
+        <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border bg-muted/30 py-1 pr-1 pl-3">
+            <code className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{url.url}</code>
+            <CopyButton value={url.url} label="Copy link" />
+          </div>
+          {(loopback || url.kind !== "local") && (
+            <Button asChild size="lg" className="px-4 pointer-coarse:hidden">
+              <a href={t3PairLink(url.url)}>Connect</a>
+            </Button>
+          )}
         </div>
       )}
     </div>

@@ -546,6 +546,35 @@ mod tests {
     }
 
     #[test]
+    fn an_update_notification_opens_where_the_update_is() {
+        let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
+        // The click may start the app, which has no answer from VM Bridge yet.
+        for starts_the_app in [false, true] {
+            let mut panel = Runtime::new(State::new(None), view, SIZE, Env::new(true, 2.0));
+            let answer = |panel: &mut Runtime<State>| {
+                let overview = serde_json::from_value(sample["overview"].clone()).unwrap();
+                panel.update(move |state, tx| state.receive(state.servers[0].id, crate::link::Event::Overview(Box::new(overview)), tx));
+            };
+            let settle = |panel: &mut Runtime<State>| {
+                for _ in 0..90 {
+                    panel.frame(1.0 / 60.0);
+                }
+            };
+            if !starts_the_app {
+                answer(&mut panel);
+            }
+            panel.update(|state, tx| state.show_notice(crate::state::LOCAL, crate::model::UPDATE, tx));
+            settle(&mut panel);
+            if starts_the_app {
+                answer(&mut panel);
+                settle(&mut panel);
+            }
+            let button = panel.elements().into_iter().find(|part| part.key.as_deref() == Some("update")).unwrap();
+            assert!((0.0..SIZE.1 - 30.0).contains(&button.rect[1]), "starts the app: {starts_the_app}, {:?}", button.rect);
+        }
+    }
+
+    #[test]
     fn a_value_that_gets_longer_stays_inside_the_panel() {
         let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
         let mut state = State::new(None);
