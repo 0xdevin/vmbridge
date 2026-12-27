@@ -1,5 +1,7 @@
 /** A smaller PNG than this loads in about the same time either way. */
 const minBytes = 20 * 1024;
+/** Decoding takes 4 bytes per pixel, however small the file. This is about three 4K screens, or 96 MB. */
+const maxPixels = 24_000_000;
 /** How many smaller copies stay in memory. Most are under 150 KB. */
 const keptCopies = 64;
 
@@ -31,7 +33,7 @@ async function shrink(image: Blob | undefined) {
   const png = Buffer.from(await image.arrayBuffer());
   // WebP has 8 bits per color, and Bun reads only the first frame of an animated PNG. Byte 24 is the bit depth.
   if (png[24]! > 8 || png.includes("acTL")) return undefined;
-  const webp = await new Bun.Image(png).webp({ lossless: true }).blob();
+  const webp = await new Bun.Image(png, { maxPixels }).webp({ lossless: true }).blob();
   return webp.size < image.size ? webp : undefined;
 }
 

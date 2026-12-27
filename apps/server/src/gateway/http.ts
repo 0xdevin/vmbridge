@@ -653,7 +653,7 @@ export class T3Gateway {
         "content-security-policy": "default-src 'none'; sandbox",
         "x-content-type-options": "nosniff",
         // An upload's ID never names other bytes.
-        "cache-control": "private, max-age=31536000, immutable",
+        ...(image ? { "cache-control": "private, max-age=31536000, immutable" } : {}),
       });
       return this.image(request, token, file.body, headers);
     }
@@ -677,16 +677,17 @@ export class T3Gateway {
    * that copy, so it is waited for. On a direct link the image itself is quick, so a copy not ready soon is skipped.
    */
   private async image(request: Request, id: string, body: Blob, headers: Headers) {
-    headers.set("vary", "Accept");
-    if (request.method === "HEAD") return new Response(null, { headers });
-    if (!drawsImage(request.headers)) return new Response(body, { headers });
+    // What `drawsImage` reads.
+    headers.set("vary", "Accept, User-Agent");
+    const answer = (image: Blob) => new Response(request.method === "HEAD" ? null : image, { headers });
+    if (!drawsImage(request.headers)) return answer(body);
     const patience = request.headers.has("cf-ray") ? 2_000 : 100;
     const smaller = await Promise.race([
       this.hub.smallerImages.of(id, () => body),
       new Promise<undefined>((resolve) => setTimeout(resolve, patience)),
     ]);
     if (smaller) headers.set("content-type", smaller.type);
-    return new Response(smaller ?? body, { headers });
+    return answer(smaller ?? body);
   }
 
   /**

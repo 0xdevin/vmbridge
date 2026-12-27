@@ -108,7 +108,7 @@ function setup(backends: Record<string, Backend | undefined>, capabilities?: Wir
 
 const bytes = (size: number) => Uint8Array.from({ length: size }, (_, index) => index % 251);
 /** A PNG of colored blocks with some noise, stored barely compressed. */
-async function screenshot() {
+function screenshot() {
   const width = 200, height = 150, row = width * 4 + 1;
   const raw = new Uint8Array(row * height);
   for (let y = 0; y < height; y++) {
@@ -117,6 +117,9 @@ async function screenshot() {
       raw.set([(x >> 4) * 16 + noise, (y >> 4) * 20, 120 + noise, 255], y * row + 1 + x * 4);
     }
   }
+  return pngFile(width, height, [8, 6], raw);
+}
+function pngFile(width: number, height: number, format: [depth: number, color: number], raw: Uint8Array) {
   const chunk = (type: string, data: Uint8Array) => {
     const body = Buffer.concat([Buffer.from(type), data]);
     const length = Buffer.alloc(4), crc = Buffer.alloc(4);
@@ -127,7 +130,7 @@ async function screenshot() {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
-  header.set([8, 6], 8);
+  header.set(format, 8);
   return new Uint8Array(Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", header), chunk("IDAT", deflateSync(raw, { level: 0 })), chunk("IEND", new Uint8Array()),
   ]));
@@ -394,7 +397,7 @@ describe("attachments through VM Bridge", () => {
     const vm1 = fakeVm();
     const { call, fetch, close } = setup({ vm1: vm1.backend });
     // Noise in a few colors: large enough to be worth shrinking, and the pixels show whether any were lost.
-    const png = await screenshot();
+    const png = screenshot();
     vm1.serve(() => new Response(png, { headers: { "content-type": "image/png" } }));
     const kept = String(value(await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555` } })).relativeUrl);
     const { attachmentId, relativeUrl } = value(await call("attachments.createUploadUrl", { type: "image", name: "image.png", mimeType: "image/png", sizeBytes: png.byteLength }));
@@ -412,7 +415,9 @@ describe("attachments through VM Bridge", () => {
         const smaller = await drawn.bytes();
         expect(drawn.headers.get("content-type")).toBe("image/webp");
         expect(drawn.headers.get("cache-control")).toContain("immutable");
-        expect(drawn.headers.get("vary")).toContain("Accept");
+        expect(drawn.headers.get("vary")).toBe("Accept, User-Agent, Origin");
+        const head = await fetch(url, { method: "HEAD", headers: { ...drawing, "cf-ray": "1" } });
+        expect(head.headers.get("content-type")).toBe("image/webp");
         expect(smaller.byteLength).toBeLessThan(png.byteLength);
         expect(await pixels(smaller)).toEqual(await pixels(png));
       }
@@ -428,13 +433,15 @@ describe("attachments through VM Bridge", () => {
     close();
   });
 
-  test("an animated or damaged PNG is sent as it is", async () => {
+  test("an animated, damaged or huge PNG is sent as it is", async () => {
     const vm1 = fakeVm();
     const { call, fetch, close } = setup({ vm1: vm1.backend });
-    const png = await screenshot();
+    const png = screenshot();
     // Animated: an acTL chunk right after the 33 bytes of signature and header.
     const animated = new Uint8Array(Buffer.concat([png.subarray(0, 33), Buffer.from([0, 0, 0, 8]), Buffer.from("acTL"), new Uint8Array(12), png.subarray(33)]));
-    for (const [index, file] of [animated, bytes(30_000)].entries()) {
+    // One bit per pixel, so 30 million pixels in under 4 MB.
+    const huge = pngFile(6000, 5000, [1, 0], new Uint8Array(751 * 5000));
+    for (const [index, file] of [animated, bytes(30_000), huge].entries()) {
       vm1.serve(() => new Response(file, { headers: { "content-type": "image/png" } }));
       const url = String(value(await call("assets.createUrl", { resource: { _tag: "tool-output-image", threadId: threadUuid, itemId: "item1", index } })).relativeUrl);
       const drawn = await fetch(url, { headers: { accept: "image/webp,*/*", "cf-ray": "1" } });
