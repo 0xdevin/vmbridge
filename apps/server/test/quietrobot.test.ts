@@ -169,7 +169,7 @@ describe("Quiet Robot commands", () => {
     const { result, chunks } = await run(provider, { stdin: "in", env: { A: "1" } });
     expect(result).toEqual({ exitCode: 3, timedOut: false });
     expect(chunks).toEqual([{ stream: "stdout", text: "hi\n" }, { stream: "stderr", text: "oh\n" }]);
-    expect(JSON.parse(calls[0]!.body)).toEqual({ cmd: "echo hi", cwd: "/workspace", env: { A: "1" }, stdin: "in", background: true, sudo: "auto", timeoutMs: 120_000 });
+    expect(JSON.parse(calls[0]!.body)).toEqual({ cmd: "echo hi", cwd: "/workspace", env: { A: "1" }, stdin: "in", background: true, sudo: "keep", timeoutMs: 120_000 });
   });
 
   test("a stream that breaks off goes on where it was", async () => {

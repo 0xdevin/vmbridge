@@ -8,7 +8,7 @@ import { noCapacity } from "./types.ts";
 /**
  * Quiet Robot (quietrobot.ai/sandboxes) through its HTTP API, which only needs `fetch`, so the same driver runs on Bun
  * and on Cloudflare Workers. A sandbox is a VM from the `base` template. Commands and files run as the `sandbox` user,
- * and `sudo` works in the commands VM Bridge sends.
+ * and `sudo` works in the commands VM Bridge sends and in what they leave running.
  */
 
 const api = "https://api.quietrobot.ai/api/v1";
@@ -340,8 +340,9 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       env: input.env,
       stdin,
       background: true,
-      // For scripts that call sudo themselves, as setup does. Where the account holds sudo for approval, they run without it.
-      sudo: "auto",
+      // For scripts that call sudo themselves, as setup does, and for what goes on running after them: T3, its terminals and
+      // the agents. Where the account holds sudo for approval, they run without it.
+      sudo: "keep",
       timeoutMs: input.timeoutMs > 0 ? Math.min(maxCommandMs, Math.max(1000, input.timeoutMs + timeoutMarginMs)) : maxCommandMs,
     };
     const execution = await ask<Execution>("POST", at(id, "/exec"), { json: body, once: crypto.randomUUID() }).catch((cause: unknown) => {
