@@ -7133,6 +7133,40 @@ describe("stopping VM Bridge", () => {
     expect(events).toEqual(["create", "wake", "sleep"]);
   });
 
+  for (const stalled of [false, true]) {
+    test(`sleeps an idle VM after its reply file ${stalled ? "stalls" : "finishes saving"} during shutdown`, async () => {
+      const { fleet, hub, t3, store, events } = idleFleet();
+      const vm = await fleet.create();
+      const backend = await fleet.ensure(vm.id);
+      store.setThreadVm("t1", vm.id);
+      const signed = "/api/assets/signed.token/movie.mp4";
+      const answer = t3.state.answer;
+      t3.state.answer = (tag, payload) => tag === "assets.createUrl" ? { relativeUrl: signed } : answer(tag, payload);
+      const http = backend.http.bind(backend);
+      const transfer = Promise.withResolvers<Response>();
+      const started = gate();
+      backend.http = (path, init) => {
+        if (path !== signed) return http(path, init);
+        started.release();
+        init?.signal?.addEventListener("abort", () => transfer.reject(new Error("stopping")), { once: true });
+        return transfer.promise;
+      };
+      const thread = { id: "t1", status: "idle" };
+      const projection = { thread, messages: [{ role: "assistant", text: "[Movie](/workspace/movie.mp4)" }] };
+      t3.state.thread = async () => Response.json({ projection });
+      hub.cacheProjection("t1", vm.id, projection, thread);
+      await started.promise;
+      expect(fleet.leased(vm.id)).toBe(true);
+      const stopping = hub.sleepIdle(1_000);
+      if (!stalled) transfer.resolve(new Response("movie", { headers: { "content-type": "video/mp4" } }));
+      await stopping;
+      expect(events).toEqual(["create", "wake", "sleep"]);
+      expect(hub.hasSavedReply("t1")).toBe(!stalled);
+      expect(store.projectionStamps(vm.id).get("t1") === threadStamp(thread)).toBe(!stalled);
+      expect(fleet.leased(vm.id)).toBe(false);
+    });
+  }
+
   test("gives up on a provider that does not answer, so stopping cannot hang", async () => {
     const { fleet, hub, driver } = idleFleet();
     const vm = await fleet.create();

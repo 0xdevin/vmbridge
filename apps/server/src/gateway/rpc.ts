@@ -11,7 +11,7 @@ import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
 import { reportActivity } from "./client-activity.ts";
 import type { Clones } from "./clones.ts";
-import { DeviceFence, isLimited, NotAllowed } from "./device-access.ts";
+import { DeviceFence, isLimited, NotAllowed, refusedProject } from "./device-access.ts";
 import { Diagnostics } from "./diagnostics.ts";
 import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
@@ -25,7 +25,7 @@ import type { Terminals } from "./terminals.ts";
 import { refusedGroupChange } from "./thread-groups.ts";
 import { bridgeScopes, type Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
-import { KeptImages } from "./kept-images.ts";
+import { KeptAssets } from "./kept-assets.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { LocalServers } from "./local-servers.ts";
 import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
@@ -1033,7 +1033,7 @@ export class Rpc {
         if (frame._tag === "Exit" && this.hub.store.vm(vmId)?.state !== "ready") return;
         for (const item of (frame.values ?? []) as Wire[]) {
           if (item.kind === "snapshot" && whole) this.hub.cacheProjection(threadId, vmId, item.projection);
-          else if (item.kind === "event") this.hub.refreshProjectionSoon(vmId, threadId);
+          else if (item.kind === "event" && call.client.access?.level !== "view") this.hub.refreshProjectionSoon(vmId, threadId);
           const sequence = item.kind === "snapshot" ? item.snapshotSequence : item.kind === "event" ? item.sequence : undefined;
           if (typeof sequence !== "number") continue;
           after = Math.max(after ?? sequence, sequence);
@@ -1232,12 +1232,7 @@ export class Rpc {
     for (const vmId of this.hub.fleet.connected()) attach(vmId);
   }
 
-  /**
-   * An asset URL from the VM that has the asset, made to point at VM Bridge, which relays it. Like other reads, it does
-   * not wake a sleeping VM. An upload VM Bridge still holds is its own to answer for, and so is a sleeping VM's project
-   * logo it kept. A thread's image points at the copy VM Bridge keeps (see `KeptImages`), so it shows while the VM
-   * sleeps.
-   */
+  /** Serve a saved file while asleep. A client with permission to wake the owner can fetch a missing copy. */
   private async assetUrl(call: Call) {
     const resource = (call.payload.resource ?? {}) as Wire;
     const attachmentId = resource._tag === "attachment" ? str(resource.attachmentId) : undefined;
@@ -1251,32 +1246,76 @@ export class Rpc {
     // A project not on a VM yet has a favicon VM Bridge may have kept, and no VM to route to.
     const vmId = attachmentId ? this.hub.attachmentVm(attachmentId) : favicon ? this.hub.routeOrNull(call.payload) : this.hub.route(call.payload);
     const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
-    const imageKey = KeptImages.key(resource);
-    const kept = imageKey && (!backend || KeptImages.fixed(resource)) ? this.hub.images.answer(imageKey) : undefined;
-    if (kept) return this.reply(call, kept);
-    // The client tells this error apart: a pending upload it cannot find is one to upload again.
-    if (!vmId && !favicon) return call.client.send(tagged(call.id, { _tag: "AssetAttachmentNotFoundError", resource }));
-    if (!vmId || !backend) {
-      const cwd = favicon ? str(resource.cwd) : undefined;
+    const checkAccess = () => {
+      if (!this.fence.canReadFile(call.client.access, resource, vmId)) throw new NotAllowed(refusedProject);
+    };
+    checkAccess();
+    const file = vmId ? this.hub.assetResource(vmId, resource) : resource;
+    const key = KeptAssets.key(file, vmId);
+    if (key && (!backend || KeptAssets.fixed(resource))) {
+      const kept = this.hub.assets.answer(key) ?? this.hub.assets.download(file, vmId);
+      if (kept) return this.reply(call, kept);
+    }
+    if (favicon && !backend) {
+      const cwd = str(resource.cwd);
       const project = cwd ? projectForPath(cwd, this.hub.projects()) : undefined;
       const icon = project ? this.hub.icons.get(project.id) : undefined;
       if (icon) return this.reply(call, { relativeUrl: iconAssetUrl(icon), expiresAt: Date.now() + 60 * 60_000 });
-      // What T3 answers for a project with no favicon: the client shows its placeholder.
-      if (favicon) return call.client.send(tagged(call.id, { _tag: "AssetProjectFaviconNotFoundError", resource }));
-      throw new Error("This VM is asleep. Sending a message wakes it.");
+      return call.client.send(tagged(call.id, { _tag: "AssetProjectFaviconNotFoundError", resource }));
     }
-    const exit = await new Promise<Frame>((resolve, reject) => {
-      try {
-        backend.request(call.tag, this.hub.into(call.payload, vmId), (frame) => frame._tag === "Exit" && resolve(frame));
-      } catch (error) {
-        reject(error);
+    // A pending upload the client cannot find is one to upload again.
+    if (!vmId) return call.client.send(tagged(call.id, { _tag: "AssetAttachmentNotFoundError", resource }));
+    // Live app documents need a fresh proof from T3 even when the rest of the reply was saved.
+    const liveApp = attachmentId && resource.renderIntent === "mcp-app";
+    if (!backend && ((!key && !liveApp) || call.client.access?.level === "view")) throw new Error("This VM is asleep.");
+    const waiting = new AbortController();
+    const requestId = String(call.id);
+    const interrupted = Promise.withResolvers<undefined>();
+    const release = call.client.access?.level === "view" ? () => {} : this.hub.fleet.lease(vmId, { touch: !backend });
+    const cancel = () => {
+      release();
+      waiting.abort();
+      interrupted.resolve(undefined);
+    };
+    call.client.cancels.set(requestId, cancel);
+    try {
+      // Stop waiting immediately. Other callers can still need the same wake or transfer.
+      const live = backend ?? (await Promise.race([this.hub.fleet.ensure(vmId, waiting.signal), interrupted.promise]));
+      if (!live || waiting.signal.aborted || !call.client.open()) return;
+      checkAccess();
+      // A wake may have changed the thread's checkout, even for a reader allowed in both projects.
+      const liveFile = backend ? file : this.hub.assetResource(vmId, resource);
+      const liveKey = KeptAssets.key(liveFile, vmId);
+      // A stalled T3 must not hold a VM awake indefinitely.
+      const signal = AbortSignal.any([waiting.signal, AbortSignal.timeout(60_000)]);
+      const pending = Promise.withResolvers<Frame>();
+      const stop = live.request(call.tag, this.hub.into(call.payload, vmId), (frame) => {
+        if (frame._tag === "Exit") pending.resolve(frame);
+      });
+      const abort = () => {
+        stop();
+        pending.reject(signal.reason);
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      const exit = await pending.promise.finally(() => signal.removeEventListener("abort", abort));
+      checkAccess();
+      const result = exit.exit as Wire | undefined;
+      if (result?._tag !== "Success") {
+        if (liveKey && !KeptAssets.fixed(resource)) this.hub.assets.forget(liveKey);
+        return call.client.send({ ...(this.hub.out(exit, vmId) as Wire), requestId: call.id });
       }
-    });
-    const result = exit.exit as Wire | undefined;
-    if (result?._tag !== "Success") return call.client.send({ ...(this.hub.out(exit, vmId) as Wire), requestId: call.id });
-    const value = this.hub.out(result.value, vmId) as Wire;
-    const image = imageKey ? await this.hub.images.keep(imageKey, resource, value, backend) : undefined;
-    this.reply(call, image ?? { ...value, relativeUrl: relayedAssetUrl(vmId, value.relativeUrl) });
+      const value = this.hub.out(result.value, vmId) as Wire;
+      // A failed background copy must not prevent using T3's live signed link.
+      const unchanged = liveKey && liveKey === KeptAssets.key(this.hub.assetResource(vmId, resource), vmId);
+      const asset = unchanged ? await Promise.race([this.hub.assets.keep(vmId, liveFile, value, live).catch(() => undefined), interrupted.promise]) : undefined;
+      checkAccess();
+      if (!waiting.signal.aborted && call.client.open()) this.reply(call, asset ?? { ...value, relativeUrl: relayedAssetUrl(vmId, value.relativeUrl) });
+    } catch (error) {
+      if (!waiting.signal.aborted && call.client.open()) throw error;
+    } finally {
+      if (call.client.cancels.get(requestId) === cancel) call.client.cancels.delete(requestId);
+      release();
+    }
   }
 
   /**
@@ -1841,10 +1880,10 @@ export class Rpc {
     if (tag === "orchestration.dispatchCommand" && (isHeldCommand(payload) || this.detachesAway(payload) || this.holdsMessage(payload))) {
       this.reply(call, { sequence: this.hub.holdCommand(payload) });
       // T3 only sends visits while the user is looking at the thread. Only the open (`opened`, sent once per thread
-      // every 10 minutes) wakes its VM, not the visits it repeats while they read it.
+      // every 10 minutes) can wake its VM. Leave it asleep when the user can already read the thread's files.
       const visited = payload.type === "thread.visit" ? str(payload.threadId) : undefined;
       if (visited) this.visitedThreads.set(client.clientId, visited);
-      if (visited && payload.opened === true) this.hub.prewakeThread(visited, "thread opened");
+      if (visited && payload.opened === true && !this.hub.hasSavedReply(visited)) this.hub.prewakeThread(visited, "thread opened");
       return;
     }
     const requestId = String(call.id);
@@ -1902,8 +1941,16 @@ export class Rpc {
     const { vmId } = routed;
     check();
 
+    const canRead = () => tag !== "projects.readFile" || this.fence.canReadFile(client.access, payload, vmId);
+    if (!canRead()) throw new NotAllowed(refusedProject);
+    // Capture the authorized checkout before the read. A worktree can change projects while the VM answers.
+    let preview = tag === "projects.readFile" ? this.hub.readPreview(vmId, payload, routed.payload) : undefined;
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
+      if (preview) {
+        const saved = this.hub.assets.preview(vmId, preview.key);
+        if (saved) return this.reply(call, this.hub.out(saved, vmId));
+      }
       // The composer's @ file search: a message to this VM is likely next.
       if (tag === "projects.searchEntries" && client.access?.level !== "view") this.hub.prewake(vmId, "@ file search");
       const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection(String(payload.threadId), vmId) : null;
@@ -1912,7 +1959,7 @@ export class Rpc {
       check();
       if (found) return this.reply(call, found);
       // Waking one costs money, so a device that views only never does.
-      const wakes = client.access?.level !== "view" && (pullRequestPage.has(tag) || webhookLog.has(tag) || wakesForIssue(tag, payload));
+      const wakes = client.access?.level !== "view" && (preview?.linked || pullRequestPage.has(tag) || webhookLog.has(tag) || wakesForIssue(tag, payload));
       if (!wakes) throw new Error("This VM is asleep. Sending a message wakes it.");
     }
 
@@ -1923,8 +1970,10 @@ export class Rpc {
     try {
       progress(awake ? "Preparing the workspace" : "Starting the VM");
       check();
-      const backend = await this.hub.fleet.ensure(vmId, launching ? signal : undefined);
+      const backend = await this.hub.fleet.ensure(vmId, launching || preview ? signal : undefined);
       check();
+      if (!canRead()) throw new NotAllowed(refusedProject);
+      if (!awake && preview) preview = this.hub.readPreview(vmId, payload, routed.payload);
       const refused = refusal(tag, payload, this.hub.nativeConfig(vmId));
       if (refused) throw new Error(refused);
       progress("Preparing the workspace");
@@ -1942,12 +1991,16 @@ export class Rpc {
       const started = performance.now();
       stop = backend.request(tag, outgoing, (frame) => {
         if (done) return;
-        client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
+        const allowed = canRead();
+        if (allowed) client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
         if (frame._tag !== "Exit") return;
         done = true;
         release();
         client.cancels.delete(String(call.id));
-        const ok = (frame.exit as Wire | undefined)?._tag === "Success";
+        if (!allowed) return client.send(tagged(call.id, notAllowed(new NotAllowed(refusedProject), client.access)));
+        const exit = frame.exit as Wire | undefined;
+        const ok = exit?._tag === "Success";
+        if (preview) this.hub.assets.keepPreview(vmId, preview.key, ok ? (exit.value as Wire) : undefined);
         this.traffic.record({ kind: "rpc", operation: tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
         if (launching) this.hub.reportSetup(launching, ok ? "Workspace handed to T3" : "T3 could not start the thread.", ok ? "done" : "failed");
       });
