@@ -48,7 +48,7 @@ import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
 import { skillFromFile, skillFromFolderPick, skillsFromDrop, type SkillUpload } from "@/lib/skill-upload";
 import { api } from "./api.ts";
-import { skillTabs } from "./navigation.tsx";
+import { defaultTabs, skillTabs } from "./navigation.tsx";
 import { Page, Section } from "./Page.tsx";
 import { agentNames } from "./Accounts.tsx";
 
@@ -89,7 +89,7 @@ function EmptyState({ icon = MagicWand01Icon, title, children }: { icon?: IconSv
 
 export function Skills({ overview }: { overview: Overview }) {
   const tabs = skillTabs(overview);
-  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault("installed"));
+  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(defaultTabs(overview).skills));
   return (
     <Page title="Skills" actions={<SyncState overview={overview} />} tabs={tabs} tab={tab} onTab={setTab}>
       {tab === "installed" && <InstalledSkills skills={overview.skills} />}

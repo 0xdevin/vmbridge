@@ -5,12 +5,12 @@ import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import { Analytics } from "./Analytics.tsx";
 import { Costs, ranges, type Range } from "./Costs.tsx";
-import { usageTabs as tabs } from "./navigation.tsx";
+import { defaultTabs, usageTabs as tabs } from "./navigation.tsx";
 import { Page } from "./Page.tsx";
 
 /** Spend and activity over the same range, which stays put when switching tabs. */
 export function Usage({ overview }: { overview: Overview }) {
-  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault("costs"));
+  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(defaultTabs(overview).usage));
   const [range, setRange] = useState<Range>("month");
   return (
     <Page

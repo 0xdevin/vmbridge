@@ -87,7 +87,15 @@ test("an exact VM name beats a shared prefix even when the menu shows a reposito
   ] satisfies Searchable[];
   const top = (query: string) => searchCommands(commands, query)[0]?.label;
   expect(top("vm-abc123")).toBe("backend");
+  expect(top("open vm-abc123")).toBe("backend");
   expect(top("wake vm-abc123")).toBe("Wake backend");
+  expect(top("please wake vm-abc123")).toBe("Wake backend");
   expect(top("resume vm-abc123")).toBe("Wake backend");
   expect(top("logs vm-abc123")).toBe("Logs for backend");
+  expect(top("show logs vm-abc123")).toBe("Logs for backend");
+});
+
+test("VM names can be abbreviated even when a repository title is displayed", () => {
+  const vm = { label: "backend", alias: "vm-abc123", keywords: "" };
+  expect(searchCommands([vm], "vmabc123")).toEqual([vm]);
 });

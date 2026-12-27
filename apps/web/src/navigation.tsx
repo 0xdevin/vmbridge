@@ -77,6 +77,16 @@ export function skillTabs({ machine }: Pick<Overview, "machine">) {
   return skills.filter((entry) => entry.id !== "machine" || machine);
 }
 
+/** A sidebar visit and a jump to its default tab are the same destination. */
+export function defaultTabs({ setup }: Pick<Overview, "setup">) {
+  return {
+    accounts: setup.provider ? "agents" : "provider",
+    usage: usageTabs[0].id,
+    skills: skills[0].id,
+    settings: settingsTabs[0].id,
+  } as const;
+}
+
 export type View = (typeof views)[number]["id"];
 
 interface ViewTabs {
@@ -90,8 +100,7 @@ export type Place = {
   [V in View]: {
     view: V;
     tab?: V extends keyof ViewTabs ? ViewTabs[V] : never;
-    vm?: V extends "canvas" ? string : never;
-    q?: V extends "logs" ? string : never;
+    vm?: V extends "canvas" | "logs" ? string : never;
   };
 }[View];
 

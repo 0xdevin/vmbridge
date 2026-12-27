@@ -27,7 +27,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   if (!query) return items.filter((item) => !item.action);
   const words = query.split(" ").filter((word) => !filler.test(word));
   const phrase = words.join(" ") || query;
-  const actionQuery = query.replace(/^resume\b/, "wake").replace(/^logs? (?:for )?/, "logs for ");
+  const actionPhrase = phrase.replace(/^resume\b/, "wake").replace(/^logs? /, "logs for ");
 
   const requested = {
     wake: words[0] === "wake" || words[0] === "resume",
@@ -38,19 +38,13 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
   function score({ label, alias, keywords, action }: T) {
     if (action && !requested[action]) return 0;
     const title = normalize(label);
-    const exact = action ? actionQuery : query;
-    if (title === exact) return 1;
-    if (alias && normalize(alias) === exact) return 0.99;
-    // "Show logs" opens Logs. "Logs api-server" prefers "Logs for api-server".
-    if (
-      title === phrase ||
-      (action &&
-        title
-          .split(" ")
-          .filter((word) => !filler.test(word))
-          .join(" ") === phrase)
-    )
-      return 0.98;
+    const alternate = alias && normalize(alias);
+    if (title === query) return 1;
+    if (alternate === query) return 0.99;
+    // "Please wake vm-abc123" must beat "Wake vm-abc123-old" even under a repository title.
+    const target = action ? actionPhrase : phrase;
+    if (title === target) return 0.98;
+    if (alternate === target) return 0.97;
     if (title.startsWith(phrase)) return 0.95;
     if (title.includes(phrase)) return 0.9;
 
@@ -62,7 +56,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     if (words.includes("signin") && title.includes("signin")) return 0.7;
 
     // Keep cmdk's typo and abbreviation matching, without matching stray letters across unrelated aliases.
-    const fuzzy = defaultFilter(title, phrase);
+    const fuzzy = Math.max(defaultFilter(title, target), alternate ? defaultFilter(alternate, target) : 0);
     return fuzzy >= 0.08 ? fuzzy * 0.6 : 0;
   }
 

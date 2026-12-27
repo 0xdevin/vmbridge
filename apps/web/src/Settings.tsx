@@ -23,7 +23,7 @@ import { CopyButton } from "./CopyButton.tsx";
 import { Devices } from "./Devices.tsx";
 import { Environment } from "./Environment.tsx";
 import { Notifications } from "./Notifications.tsx";
-import { settingsTabs as tabs } from "./navigation.tsx";
+import { defaultTabs, settingsTabs as tabs } from "./navigation.tsx";
 import { Page, Section } from "./Page.tsx";
 import { PeakUse } from "./PeakUse.tsx";
 import { hasSizes, SizeOption } from "./price.tsx";
@@ -32,7 +32,7 @@ import { SetupScriptDialog, SetupStatus } from "./RepoSetup.tsx";
 import { Updates } from "./Updates.tsx";
 
 export function Settings({ overview, traffic, onLoggedOut }: { overview: Overview; traffic: TrafficEvent[]; onLoggedOut: () => void }) {
-  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault("vms"));
+  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(defaultTabs(overview).settings));
   const attention: Partial<Record<typeof tab, boolean>> = { updates: overview.bridge.update !== null, password: overview.password.short };
   return (
     <Page title="Settings" tabs={tabs.map((entry) => ({ ...entry, attention: attention[entry.id] }))} tab={tab} onTab={setTab}>

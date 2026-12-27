@@ -33,7 +33,7 @@ import { CopyButton, CopyTextButton } from "./CopyButton.tsx";
 import { GitHubApps } from "./GitHubApps.tsx";
 import { McpServers } from "./McpServers.tsx";
 import { Row, useList } from "./motion.tsx";
-import { accountTabs } from "./navigation.tsx";
+import { accountTabs, defaultTabs } from "./navigation.tsx";
 import { Page, Section } from "./Page.tsx";
 import { sizePrice } from "./price.tsx";
 import { Private } from "./Private.tsx";
@@ -71,7 +71,7 @@ const savedTokens = ({ github, githubOwners }: Overview) => [...(github ? [{ own
 export function Accounts({ overview }: { overview: Overview }) {
   const risky = savedTokens(overview).some(({ owner, account }) => savedTokenRepos(overview, owner)?.length !== 0 && githubTokenRisks(account).length > 0);
   const tabs = accountTabs(overview);
-  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
+  const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(defaultTabs(overview).accounts));
   const attention: Partial<Record<typeof tab, boolean>> = {
     provider: !overview.setup.provider,
     github: !overview.setup.github || risky,

@@ -33,9 +33,9 @@ import { Vms } from "./Vms.tsx";
  * Links from before pages were merged are rewritten in main.tsx.
  */
 function useView() {
-  // `q` is the search in Logs, which a link can fill in (see VmLogsLink). It does not outlast the visit.
+  // Clear the free-text Logs filter on navigation. A VM-specific link uses its stable ID.
   const [route, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, q: parseAsString, vm: parseAsString });
-  return [route, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: next.q ?? null, vm: next.vm ?? null })] as const;
+  return [route, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: null, vm: next.vm ?? null })] as const;
 }
 
 interface AuthState {
@@ -203,7 +203,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
               </div>
             )}
           </Reveal>
-          <main className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background [view-transition-name:panel]">
+          <main tabIndex={-1} aria-label={current.label} className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background [view-transition-name:panel]">
             {overview && (
               <Arrive key={view} view={view}>
                 {view === "canvas" && <Vms overview={overview} traffic={traffic} onPair={() => go({ view: "settings", tab: "devices" })} />}

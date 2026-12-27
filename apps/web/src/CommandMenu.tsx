@@ -11,7 +11,7 @@ import { searchCommands, type Searchable } from "@/lib/command-search";
 import { canWake, vmRank, vmStatus, vmTitle } from "@/lib/vm-status";
 import { api } from "./api.ts";
 import { ProviderLogo } from "./brand.tsx";
-import { destinations, type Place, type View } from "./navigation.tsx";
+import { defaultTabs, destinations, type Place, type View } from "./navigation.tsx";
 import { hasSizes, SizeOption } from "./price.tsx";
 import { sendEach } from "./Vms.tsx";
 
@@ -23,7 +23,7 @@ const arrow = <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={1.75} />;
 type Step = "home" | "providers" | { provider: ProviderId; size?: VmSize };
 type MenuProps = { overview: Overview; onGo: (place: Place) => void };
 
-type Route = { view: View; tab: string | null; vm: string | null; q: string | null };
+type Route = { view: View; tab: string | null; vm: string | null };
 const historyLimit = 5; // Current destination and the four before it.
 
 /** Track visits from the sidebar and VM details too. Never store search text or actions. */
@@ -36,11 +36,11 @@ function useRecent(overview: Overview, route: Route) {
     } catch {}
     return [];
   });
-  const { view, tab, vm, q } = route;
-  const logs = view === "logs" && q ? overview.vms.find((entry) => entry.name === q) : undefined;
-  let id = `${view}/${tab ?? ""}`;
-  if (view === "canvas" && vm) id = `vm:${vm}`;
-  if (logs) id = `logs:${logs.id}`;
+  const { view, tab, vm } = route;
+  let id: string;
+  if (view === "canvas") id = vm ? `vm:${vm}` : "canvas/";
+  else if (view === "logs") id = vm ? `logs:${vm}` : "logs/";
+  else id = `${view}/${tab ?? defaultTabs(overview)[view]}`;
   useEffect(() => {
     if (id === recent[0]) return;
     const next = [id, ...recent.filter((entry) => entry !== id)].slice(0, historyLimit);
@@ -104,7 +104,14 @@ export function CommandMenu({ overview, onGo, route }: MenuProps & { route: Rout
         showCloseButton={false}
         aria-describedby={undefined}
         className="top-[min(25%,10rem)] max-h-[70dvh] translate-y-0 gap-0 overflow-hidden rounded-xl! p-0 sm:max-w-lg"
-        onCloseAutoFocus={(event) => picked.current && event.preventDefault()}
+        onCloseAutoFocus={(event) => {
+          if (!picked.current) return;
+          const main = document.querySelector("main");
+          if (!main) return;
+          event.preventDefault();
+          const target = main.querySelector<HTMLElement>('[data-command-focus], nav [aria-current="page"]') ?? main;
+          target.focus({ preventScroll: true });
+        }}
         onEscapeKeyDown={(event) => {
           if (step === "home") return;
           event.preventDefault();
@@ -249,7 +256,7 @@ function homeChoices({ overview, onGo, change }: ChoiceProps): Choice[] {
           keywords,
           icon,
           hint: title === vm.name ? vm.providerLabel : vm.name,
-          onSelect: () => onGo({ view: "logs", q: vm.name }),
+          onSelect: () => onGo({ view: "logs", vm: vm.id }),
         },
       ];
       if (canWake(vm)) {
