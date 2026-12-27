@@ -11,7 +11,7 @@ import { searchCommands, type Searchable } from "@/lib/command-search";
 import { canWake, vmRank, vmStatus, vmTitle } from "@/lib/vm-status";
 import { api } from "./api.ts";
 import { ProviderLogo } from "./brand.tsx";
-import { destinations, type Place, recentDestinations, type Route } from "./navigation.tsx";
+import { destinations, type Place, recentDestinations, type Route, vmLogs } from "./navigation.tsx";
 import { hasSizes, SizeOption } from "./price.tsx";
 import { sendEach } from "./Vms.tsx";
 
@@ -287,7 +287,7 @@ function homeChoices({ overview, onGo, change }: ChoiceProps): Choice[] {
           keywords,
           icon,
           hint: title === vm.name ? vm.providerLabel : vm.name,
-          onSelect: () => onGo({ view: "logs", vm: vm.id }),
+          onSelect: () => onGo(vmLogs(vm)),
         },
       ];
       if (canWake(vm)) {

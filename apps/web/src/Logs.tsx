@@ -14,6 +14,7 @@ import { durationTone, loggedVms, logFilters, type LogFilter } from "@/lib/logs"
 import { cn } from "@/lib/utils";
 import { clock, duration, useTick } from "./api.ts";
 import { Logo, ProviderLogo } from "./brand.tsx";
+import { vmLogs } from "./navigation.tsx";
 
 /** Identical requests in a row (T3 polls a lot) fold into one line with a count. */
 interface Row {
@@ -112,7 +113,7 @@ const filterIds = Object.keys(logFilters) as LogFilter[];
 export function VmLogsLink({ vm }: { vm: VmInfo }) {
   const [, setUrl] = useQueryStates({ view: parseAsString, tab: parseAsString, q: parseAsString, vm: parseAsString });
   return (
-    <Button variant="outline" size="sm" className="self-start" onClick={() => void setUrl({ view: "logs", tab: null, q: null, vm: vm.id })}>
+    <Button variant="outline" size="sm" className="self-start" onClick={() => void setUrl({ ...vmLogs(vm), tab: null })}>
       <HugeiconsIcon icon={File01Icon} data-icon="inline-start" strokeWidth={1.75} />
       Show logs
     </Button>

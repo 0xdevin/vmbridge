@@ -101,8 +101,14 @@ export type Place = {
     view: V;
     tab?: V extends keyof ViewTabs ? ViewTabs[V] : never;
     vm?: V extends "canvas" | "logs" ? string : never;
+    q?: V extends "logs" ? string : never;
   };
 }[View];
+
+/** The ID scopes events exactly. Keep the name filter for dashboards that only read q. */
+export function vmLogs({ id, name }: Pick<VmInfo, "id" | "name">) {
+  return { view: "logs", vm: id, q: name } as const;
+}
 
 export type Route = { view: View; tab: string | null; vm: string | null };
 

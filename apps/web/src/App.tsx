@@ -33,9 +33,9 @@ import { Vms } from "./Vms.tsx";
  * Links from before pages were merged are rewritten in main.tsx.
  */
 function useView() {
-  // Clear the free-text Logs filter on navigation. A VM-specific link uses its stable ID.
+  // Clear the previous tab and filters unless the destination supplies its own.
   const [route, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, q: parseAsString, vm: parseAsString });
-  return [route, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: null, vm: next.vm ?? null })] as const;
+  return [route, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: next.q ?? null, vm: next.vm ?? null })] as const;
 }
 
 interface AuthState {
