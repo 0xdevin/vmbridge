@@ -30,6 +30,7 @@ function fakeVm() {
       minted++;
       return { attachmentId: `pending-00000000-0000-4000-8000-00000000000${minted}`, relativeUrl: `/api/attachments/upload/vmtoken${minted}`, expiresAt: 1 };
     }
+    if (tag === "server.getConfig") return { environment: { environmentId: "env1", orchestrationProtocolVersion: 2 } };
     if (tag === "projects.readFile") return { relativePath: payload.relativePath, contents: "a,b\n1,2\n", byteLength: 8, truncated: false };
     if (tag === "assets.createUrl") return { relativeUrl: "/api/assets/payload.signature/image.png", expiresAt: 2, sourcePath: "/workspace/a.png", ...assetAnswer };
     return { from: tag, payload };
@@ -74,6 +75,7 @@ function setup(backends: Record<string, Backend | undefined>, capabilities?: Wir
     backend: (id: string) => backends[id],
     connected: () => Object.keys(backends).filter((id) => backends[id]),
     join: () => undefined,
+    stoppingWake: () => false,
     ensure: async (id: string) => {
       woken.push(id);
       return backends[id];
@@ -395,6 +397,104 @@ describe("attachments through VM Bridge", () => {
     await pending;
     expect(released).toBe(true);
     expect(vm.requests).toEqual([]);
+    close();
+  });
+
+  test("a reply nobody opened saves its files before sleep and plays two hours later without a wake", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { hub, store, call, fetch, woken, close } = setup(backends);
+    const attachmentId = `${threadUuid}-11111111-2222-4333-8444-555555555555-pdf`;
+    const videoId = `${threadUuid}-11111111-2222-4333-8444-555555555556-mp4`;
+    const thread = { id: threadUuid, worktreePath: "/workspace/wt", latestRunId: "r2", status: "completed" };
+    const projection = {
+      thread,
+      messages: [
+        { role: "assistant", runId: "r1", text: "[old](old.mp4)" },
+        { role: "user", runId: "r2", text: "[input](input.mp4)" },
+        { role: "assistant", runId: "r2", streaming: true, text: "[partial](unfinished.mp4)" },
+        {
+          role: "assistant",
+          runId: "r2",
+          streaming: false,
+          text: [
+            "![Movie](./my%20film.mp4) [Watch](/workspace/wt/my%20film.mp4) [Broken](missing.pdf)",
+            "[Report](sandbox:/workspace/wt/results.xlsx) [Data](results.csv)",
+            "[Web](https://example.com/file.mp4) [Skip](../outside.pdf)",
+          ].join(" "),
+          attachments: [
+            { id: attachmentId, type: "file", name: "doc.pdf", mimeType: "application/pdf" },
+            { id: videoId, type: "file", name: "clip.mp4", mimeType: "video/mp4" },
+          ],
+        },
+      ],
+    };
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let leases = 0;
+    hub.fleet.lease = () => {
+      leases++;
+      return () => { leases--; };
+    };
+    let report = (_item: Wire) => {};
+    const request = vm.backend.request.bind(vm.backend);
+    vm.backend.request = (tag, input, receive) => {
+      if (tag === "orchestration.subscribeShell") report = (item) => receive({ _tag: "Chunk", values: [item] });
+      return request(tag, input, receive);
+    };
+    vm.backend.json = async <T>() => ({ projection }) as T;
+    vm.backend.http = async (path) => {
+      const name = decodeURIComponent(path.split("/").at(-1)!);
+      if (name === "my film.mp4") {
+        started.resolve();
+        await resume.promise;
+      }
+      if (name === "missing.pdf") return new Response(null, { status: 404 });
+      return new Response(name, { headers: { "content-type": name.endsWith(".mp4") ? "video/mp4" : "application/octet-stream" } });
+    };
+    const invoke = vm.backend.call.bind(vm.backend);
+    vm.backend.call = async <T>(tag: string, input: unknown) => {
+      const result = await invoke<T>(tag, input);
+      if (tag !== "assets.createUrl") return result;
+      const resource = (input as { resource: Wire }).resource;
+      const name = String(resource.path ?? resource.fileName).split("/").at(-1)!;
+      return { relativeUrl: `/api/assets/signed.token/${encodeURIComponent(name)}`, fileRevision: "1" } as T;
+    };
+    await hub.fleet.onConnect("vm1", vm.backend);
+    report({ kind: "snapshot", snapshot: { projects: [], threads: [] } });
+    report({ kind: "thread.updated", thread, location: "active" });
+    // The shell is always subscribed, even when no device is watching this thread.
+    await started.promise;
+    expect(store.projection(thread.id, "vm1")).toBeDefined();
+    expect(leases).toBe(1);
+    const saving = hub.saveBeforeSleep("vm1");
+    resume.resolve();
+    await saving;
+    expect(leases).toBe(0);
+    expect(vm.requests.filter(({ tag }) => tag === "assets.createUrl")).toHaveLength(6);
+    backends.vm1 = undefined;
+    store.updateVm("vm1", { state: "sleeping" });
+    expect(hub.assets.sweep(Date.now() + 2 * 60 * 60_000)).toBe(0);
+    const visit = { type: "thread.visit", commandId: "visit", threadId: thread.id, visitedAt: new Date().toISOString(), opened: true };
+    expect((await call("orchestration.dispatchCommand", visit))._tag).toBe("Success");
+    const media = { _tag: "media-file", threadId: thread.id };
+    for (const [resource, name] of [
+      [{ ...media, path: "/vms/vm1/workspace/wt/./my film.mp4", hostOnly: true }, "my film.mp4"],
+      [{ ...media, path: "/workspace/wt/my film.mp4" }, "my film.mp4"],
+      [{ ...media, path: "/vms/vm1/workspace/wt/results.xlsx" }, "results.xlsx"],
+      [{ ...media, path: "/vms/vm1/workspace/wt/results.csv", disposition: "attachment" }, "results.csv"],
+      [{ _tag: "attachment", attachmentId: videoId, fileName: "clip.mp4", mimeType: "video/mp4", disposition: "inline" }, "clip.mp4"],
+      [{ _tag: "attachment", attachmentId: videoId, fileName: "clip.mp4", mimeType: "video/mp4" }, "clip.mp4"],
+      [{ _tag: "attachment", attachmentId, fileName: "doc.pdf", mimeType: "application/pdf", disposition: "inline" }, "doc.pdf"],
+    ] as const) {
+      const url = value(await call("assets.createUrl", { resource })).relativeUrl;
+      expect(await (await fetch(String(url))).text()).toBe(name);
+    }
+    const sheet = value(await call("projects.readFile", { cwd: "/vms/vm1/workspace/wt", relativePath: "results.csv" }));
+    expect(sheet.contents).toBe("a,b\n1,2\n");
+    expect(woken).toEqual([]);
+    await call("assets.createUrl", { resource: { ...media, path: "/workspace/wt/missing.pdf" } });
+    expect(woken).toEqual(["vm1"]);
     close();
   });
 

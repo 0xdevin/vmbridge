@@ -4,7 +4,7 @@ import type { Backend } from "../vm/backend.ts";
 import { assetPrefix, maxUploadBytes, relayedAsset } from "./attachments.ts";
 import { keptIconHeaders } from "./icons.ts";
 import type { SmallerImages } from "./smaller-images.ts";
-import type { Wire } from "./types.ts";
+import { str, type Wire } from "./types.ts";
 
 /** Stands where a VM ID goes in an asset URL. The random ID after it names one immutable copy. */
 export const keptOwner = "kept";
@@ -29,7 +29,7 @@ interface Kept {
 }
 
 /**
- * Keep files when T3 mints their URLs. A client may reuse one for half an hour, even after the VM sleeps.
+ * Keep files from completed replies and client URL requests. Playback can start after the VM sleeps.
  * The original image tables already store arbitrary bytes in ordered chunks, so old image links keep working.
  */
 export class KeptAssets {
@@ -46,6 +46,11 @@ export class KeptAssets {
     if (typeof tag !== "string" || (!fixed.has(tag) && !changing.has(tag))) return undefined;
     // A live app document carries a proof signed for its original URL.
     if (resource.renderIntent === "mcp-app") return undefined;
+    // T3 marks links written relative to the workspace hostOnly. The file viewer omits that hint for the same path.
+    if (tag === "media-file" && resource.hostOnly === true) {
+      const { hostOnly: _, ...file } = resource;
+      resource = file;
+    }
     return JSON.stringify(resource, Object.keys(resource).sort());
   }
 
@@ -56,7 +61,7 @@ export class KeptAssets {
   /** Saving a preview requests the same bytes with a download disposition. Never make a download render inline. */
   download(resource: Wire) {
     const { disposition, ...preview } = resource;
-    if (disposition !== "attachment") return undefined;
+    if (disposition !== "attachment" && !(resource._tag === "attachment" && !disposition && resource.fileName)) return undefined;
     const key = KeptAssets.key(resource._tag === "attachment" ? { ...preview, disposition: "inline" } : preview);
     return key ? this.answer(key, true) : undefined;
   }
@@ -71,12 +76,16 @@ export class KeptAssets {
     return { ...(JSON.parse(kept.answer) as Wire), relativeUrl: `${assetPrefix}${keptOwner}.${token}/${kept.name}`, expiresAt: Date.now() + 60 * 60_000 };
   }
 
+  hasReply(threadId: string) {
+    return !!this.db.one("SELECT 1 FROM kept_images WHERE thread_id = ? LIMIT 1", threadId);
+  }
+
   forget(key: string) {
     this.fetching.delete(key);
     this.db.run("DELETE FROM kept_images WHERE key = ?", key);
   }
 
-  keep(key: string, resource: Wire, answer: Wire, backend: Pick<Backend, "http">): Promise<Wire | undefined> {
+  keep(key: string, resource: Wire, answer: Wire, backend: Pick<Backend, "http">, threadId?: string): Promise<Wire | undefined> {
     const revision = typeof answer.fileRevision === "string" ? answer.fileRevision : null;
     const kept = this.db.one<Kept>("SELECT revision FROM kept_images WHERE key = ?", key);
     if (kept && kept.revision === revision && (revision !== null || KeptAssets.fixed(resource))) return Promise.resolve(this.answer(key));
@@ -85,14 +94,14 @@ export class KeptAssets {
     const pending = this.fetching.get(key);
     if (pending?.revision === revision) return pending.result;
     const current = () => this.fetching.get(key)?.result === result;
-    const result: Promise<Wire | undefined> = this.fetch(key, revision, answer, backend, current).finally(() => {
+    const result: Promise<Wire | undefined> = this.fetch(key, revision, answer, backend, current, threadId ?? str(resource.threadId)).finally(() => {
       if (current()) this.fetching.delete(key);
     });
     this.fetching.set(key, { revision, result });
     return result;
   }
 
-  private async fetch(key: string, revision: string | null, answer: Wire, backend: Pick<Backend, "http">, current: () => boolean) {
+  private async fetch(key: string, revision: string | null, answer: Wire, backend: Pick<Backend, "http">, current: () => boolean, threadId?: string) {
     const relativeUrl = typeof answer.relativeUrl === "string" ? answer.relativeUrl : "";
     const name = t3AssetUrl.exec(relativeUrl)?.[1];
     if (!name || new URL(relativeUrl, "http://vm").pathname !== relativeUrl) return undefined;
@@ -107,7 +116,7 @@ export class KeptAssets {
       const id = crypto.randomUUID();
       this.db.transaction(() => {
         this.db.run(
-          "INSERT INTO kept_images (key, id, name, content_type, disposition, revision, answer, used_at, size_bytes, policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO kept_images (key, id, name, content_type, disposition, revision, answer, used_at, size_bytes, policy, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           key,
           id,
           name,
@@ -118,6 +127,7 @@ export class KeptAssets {
           Date.now(),
           file.size,
           response.headers.get("content-security-policy"),
+          threadId ?? null,
         );
         file.chunks.forEach((chunk, seq) => this.db.run("INSERT INTO kept_image_chunks (image_id, seq, data) VALUES (?, ?, ?)", id, seq, chunk));
       });
@@ -185,10 +195,14 @@ export class KeptAssets {
     return relayedAsset(new Response(body, { status: headers.has("content-range") ? 206 : 200, headers }));
   }
 
-  /** T3 opens delimited sheets with projects.readFile. Other file reads include automatic probes for media. */
-  previewKey(input: Wire) {
-    if (input.allowMissing || input.encoding || typeof input.relativePath !== "string" || !/\.[ct]sv$/i.test(input.relativePath)) return undefined;
-    return JSON.stringify([input.cwd, input.relativePath]);
+  /** Most projects.readFile calls are probes. Only remember text an agent linked, or delimited sheets. */
+  previewKey(input: Wire, vmId?: string) {
+    if (input.allowMissing || input.encoding || typeof input.relativePath !== "string") return undefined;
+    const cwd = str(input.cwd);
+    const path = input.relativePath;
+    const key = JSON.stringify([cwd, cwd && path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path]);
+    if (vmId && !/\.[ct]sv$/i.test(path) && !this.db.one("SELECT 1 FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key)) return undefined;
+    return key;
   }
 
   preview(vmId: string, key: string) {

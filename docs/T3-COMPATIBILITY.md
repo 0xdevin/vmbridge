@@ -171,7 +171,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `projects.listEntries` | Partial | Awake only. |
 | `projects.listIgnoredFiles` | Partial | Awake only. |
-| `projects.readFile` | Partial | CSV and TSV text previews use a saved copy during sleep. A missing preview wakes the owner for a device with full access. Other reads require an awake VM. |
+| `projects.readFile` | Partial | Saved text previews from replies and CSV or TSV reads work during sleep. A missing CSV or TSV preview wakes the owner for a device with full access. Other reads require an awake VM. |
 | `projects.searchContents` | Partial | Awake only. |
 | `projects.searchEntries` | Partial | Asleep: searched in the file list the VM saved as it went to sleep, or in GitHub's tree for the branch, and the VM starts waking. Fails when neither is available. |
 | `projects.writeFile` | Compatible | Wakes. |
@@ -298,7 +298,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `attachments.createUploadUrl` | Compatible | VM Bridge takes the upload and hands it to the VM with the message that sends it. |
 | `attachments.delete` | Compatible | |
-| `assets.createUrl` | Partial | Serves held uploads, saved files and project icons during sleep. A request or retry for a missing thread or workspace file wakes its VM unless the device is view-only. |
+| `assets.createUrl` | Partial | Saves attachments and linked local files when a reply finishes, even with no viewers. Serves saved files, held uploads and project icons during sleep. A request or retry for a missing thread or workspace file wakes its VM unless the device is view-only. |
 | `assets.persistChatAttachments` | Compatible | Persists inline images on the owner or holds them under native IDs for up to 24 hours until a message assigns them to a VM. |
 | `secrets.answerRequest` | Compatible | A sleeping VM's run has ended, so it answers `agent_stopped`, as T3 does. |
 | `agentFeedback.answerRequest` | Compatible | Wakes. |

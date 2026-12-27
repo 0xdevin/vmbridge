@@ -1246,9 +1246,10 @@ export class Rpc {
     // A project not on a VM yet has a favicon VM Bridge may have kept, and no VM to route to.
     const vmId = attachmentId ? this.hub.attachmentVm(attachmentId) : favicon ? this.hub.routeOrNull(call.payload) : this.hub.route(call.payload);
     const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
-    const key = KeptAssets.key(resource);
+    const file = vmId ? this.hub.assetResource(vmId, resource) : resource;
+    const key = KeptAssets.key(file);
     if (key && (!backend || KeptAssets.fixed(resource))) {
-      const kept = this.hub.assets.answer(key) ?? this.hub.assets.download(resource);
+      const kept = this.hub.assets.answer(key) ?? this.hub.assets.download(file);
       if (kept) return this.reply(call, kept);
     }
     if (favicon && !backend) {
@@ -1859,10 +1860,10 @@ export class Rpc {
     if (tag === "orchestration.dispatchCommand" && (isHeldCommand(payload) || this.detachesAway(payload) || this.holdsMessage(payload))) {
       this.reply(call, { sequence: this.hub.holdCommand(payload) });
       // T3 only sends visits while the user is looking at the thread. Only the open (`opened`, sent once per thread
-      // every 10 minutes) wakes its VM, not the visits it repeats while they read it.
+      // every 10 minutes) can wake its VM. Leave it asleep when the user can already read the thread's files.
       const visited = payload.type === "thread.visit" ? str(payload.threadId) : undefined;
       if (visited) this.visitedThreads.set(client.clientId, visited);
-      if (visited && payload.opened === true) this.hub.prewakeThread(visited, "thread opened");
+      if (visited && payload.opened === true && !this.hub.assets.hasReply(visited)) this.hub.prewakeThread(visited, "thread opened");
       return;
     }
     const requestId = String(call.id);
@@ -1920,7 +1921,7 @@ export class Rpc {
     const { vmId } = routed;
     check();
 
-    const preview = tag === "projects.readFile" ? this.hub.assets.previewKey(routed.payload) : undefined;
+    const preview = tag === "projects.readFile" ? this.hub.assets.previewKey(routed.payload, vmId) : undefined;
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
       if (preview) {

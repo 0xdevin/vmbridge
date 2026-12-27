@@ -947,9 +947,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
         threadId, vmId, updatedAt, stamp, first,
       );
       if (saved) this.setLaterParts(threadId, rest);
+      return saved > 0;
     };
     // A copy: the VM has the thread, and its sleep is noted after this.
-    this.db.unsynced(() => this.db.transaction(save));
+    return this.db.unsynced(() => this.db.transaction(save));
   }
 
   clones<T>(): T[] {

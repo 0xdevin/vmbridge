@@ -737,6 +737,11 @@ export const migrations = [
     PRIMARY KEY (vm_id, key)
   );
   `,
+  // A thread with saved output can be opened without starting its VM.
+  `
+  ALTER TABLE kept_images ADD COLUMN thread_id TEXT;
+  CREATE INDEX kept_images_thread ON kept_images (thread_id);
+  `,
 ];
 
 /**

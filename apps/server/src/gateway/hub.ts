@@ -27,6 +27,7 @@ import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
 import { KeptAssets } from "./kept-assets.ts";
+import { replyFiles } from "./reply-files.ts";
 import { SmallerImages } from "./smaller-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { mcpServers } from "./mcp-gateway.ts";
@@ -215,6 +216,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly deletionRetries = new Map<string, ReturnType<typeof setTimeout>>();
   /** VMs to tell once more to turn off cleanup rules (see `turnCleanupOff`). */
   private readonly cleanupRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  /** One transfer at a time per VM. Large files must not block saving the rest of its transcripts. */
+  private readonly savingFiles = new Map<string, Promise<void>>();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /**
    * Per device and thread, the VM and the newest sequence VM Bridge passed the device from that VM while it was awake.
@@ -2250,13 +2253,85 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /**
-   * Saves a thread's projection, only from the VM holding the thread. `stamp` is its shell row when the projection was
-   * read: by default the row VM Bridge has now, which a later change to the thread moves on and saves again.
+   * Use the shell row that triggered the read. The pre-sleep check can see a completed run before the
+   * subscription reports it, and its files must be saved along with the transcript.
    */
-  cacheProjection(threadId: string, vmId: string, projection: unknown, stamp = this.stampOf(vmId, threadId)) {
+  cacheProjection(threadId: string, vmId: string, projection: unknown, shellRow = this.rowOf(vmId, threadId)) {
     const value = projection as Projection | null;
     if (value?.thread?.id !== threadId || this.store.threadVm(threadId) !== vmId) return;
-    this.store.saveProjection(threadId, vmId, value.updatedAt ?? null, stamp, value);
+    const stamp = shellRow ? threadStamp(shellRow) : null;
+    if (!this.store.saveProjection(threadId, vmId, value.updatedAt ?? null, stamp, value)) return;
+    const backend = this.fleet.backend(vmId);
+    const row = shellRow ?? value.thread;
+    if (!backend || isWorking(row) || isWorking(value.thread)) return;
+    const cwd = this.threadRoot(vmId, row) ?? this.threadRoot(vmId, value.thread) ?? undefined;
+    const files = replyFiles(value, threadId, cwd, str(row.latestRunId));
+    if (!files.length) return;
+    const previous = this.savingFiles.get(vmId) ?? Promise.resolve();
+    const deadline = Date.now() + 60_000;
+    const saving = previous.then(async () => {
+      if (this.fleet.backend(vmId) !== backend || Date.now() >= deadline) return;
+      // Automatic sleep can be due the moment the agent finishes. Don't reset the idle clock for a download.
+      const release = this.fleet.lease(vmId, { touch: false });
+      try {
+        for (const resource of files) {
+          if (Date.now() >= deadline || this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) break;
+          // A missing file cannot prevent the others being kept.
+          await this.keepReplyFile(backend, vmId, threadId, cwd, resource).catch(() => {});
+        }
+      } finally {
+        release();
+      }
+    }).finally(() => {
+      if (this.savingFiles.get(vmId) === saving) this.savingFiles.delete(vmId);
+    });
+    this.savingFiles.set(vmId, saving);
+  }
+
+  private threadRoot(vmId: string, row: Row) {
+    const project = str(row.projectId);
+    return str(row.worktreePath) ?? (project ? this.workspaceRoot(vmId, project) : undefined);
+  }
+
+  /** Match raw Markdown paths, client-visible project paths, and paths relative to the thread's worktree. */
+  assetResource(vmId: string, resource: Wire) {
+    if (resource._tag !== "media-file" && resource._tag !== "workspace-file") return resource;
+    const native = this.into(resource, vmId);
+    let path = str(native.path);
+    if (!path) return native;
+    if (!path.startsWith("/") && !path.startsWith("~")) {
+      const row = this.rowOf(vmId, String(resource.threadId));
+      const cwd = row && this.threadRoot(vmId, row);
+      if (cwd) path = `${cwd}/${path}`;
+    }
+    return { ...native, path: path.replace(/(^|\/)\.\//g, "$1") };
+  }
+
+  private async keepReplyFile(backend: Backend, vmId: string, threadId: string, cwd: string | undefined, resource: Wire) {
+    const attachment = str(resource.attachmentId);
+    if (attachment && !this.attachmentThreads(attachment).includes(threadId)) return;
+    let answer: Wire;
+    try {
+      answer = await backend.call<Wire>("assets.createUrl", { resource }, 10_000);
+    } catch (error) {
+      // T3 signs unrecognized formats only for download.
+      if (!(error instanceof T3Rejected) || resource._tag !== "media-file" || resource.disposition) throw error;
+      resource = { ...resource, disposition: "attachment" };
+      answer = await backend.call<Wire>("assets.createUrl", { resource }, 10_000);
+    }
+    // T3 opens text files (including CSVs) through projects.readFile and downloads the bytes separately.
+    const path = str(resource.path);
+    if (cwd && path && resource.disposition === "attachment") {
+      const input = { cwd, relativePath: path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path };
+      const key = this.assets.previewKey(input);
+      if (key) {
+        const value = await backend.call<Wire>("projects.readFile", input, 10_000).catch(() => undefined);
+        this.assets.keepPreview(vmId, key, value);
+      }
+    }
+    if (this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) return;
+    const key = KeptAssets.key(resource)!;
+    await this.assets.keep(key, resource, this.out(answer, vmId) as Wire, backend, threadId);
   }
 
   private rowOf(vmId: string, threadId: string): Row | undefined {
@@ -2273,9 +2348,8 @@ export class Hub extends EventEmitter<HubEvents> {
    * long thread without the rest while its VM sleeps.
    */
   private async saveThread(backend: Backend, vmId: string, row: Row, signal?: AbortSignal) {
-    const stamp = threadStamp(row);
     const { projection } = await backend.json<{ projection?: unknown }>(`/api/orchestration/threads/${encodeURIComponent(row.id)}`, { signal });
-    this.cacheProjection(row.id, vmId, projection, stamp);
+    this.cacheProjection(row.id, vmId, projection, row);
   }
 
   /**
@@ -2314,7 +2388,9 @@ export class Hub extends EventEmitter<HubEvents> {
       await this.saveThread(backend, vmId, row, AbortSignal.timeout(Math.max(deadline - Date.now(), 1))).catch(() => {});
       return next();
     };
-    await Promise.race([Promise.all([next(), next(), next()]), sleep(budgetMs)]);
+    // A completed transcript may already have its stamp while its files are still coming in.
+    const saved = Promise.all([next(), next(), next()]).then(() => this.savingFiles.get(vmId));
+    await Promise.race([saved, sleep(budgetMs)]);
   }
 
   /** Before a sleep the idle sweep did not decide on, such as one asked for on the dashboard: saves what changed. */
