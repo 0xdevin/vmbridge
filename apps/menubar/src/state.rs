@@ -216,6 +216,8 @@ pub struct State {
     pub opens_at_login: bool,
     /// Whether the panel shows.
     pub open: bool,
+    /// The most height the panel can take on its screen.
+    pub room: f32,
     pub images: Option<ImageCache>,
     pub logos: HashMap<&'static str, Image>,
     /// Projects' logos, by URL.
@@ -252,6 +254,7 @@ impl State {
             asked: false,
             opens_at_login: false,
             open: false,
+            room: crate::ui::SIZE.1,
             images: None,
             logos: HashMap::new(),
             icons: HashMap::new(),
@@ -517,8 +520,12 @@ impl State {
     }
 
     /// The panel opened: shows what is true now rather than when the stream last spoke.
-    pub fn opened(&mut self) {
+    pub fn opened(&mut self, tx: &mut Tx) {
         self.open = true;
+        // The arrow keys work at once, without Tab first.
+        if self.overview().is_some() && !self.adding {
+            tx.focus_when_shown(crate::ui::tab_key(self.tab), false);
+        }
         // Takes the caret if the password is asked for, now or once the server has answered.
         self.fields.password.focused = true;
         self.want_permission();
