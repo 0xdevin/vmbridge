@@ -211,15 +211,26 @@ test("the literal VM name wins over a name found by stripping a navigation prefi
   }
 });
 
-test("an abbreviated lookup keeps matching VM names ahead of a competing wake", () => {
+test("bare wake lists actions first, while a named wake preserves competing VM lookups", () => {
   const api = { label: "api", vmId: "one", keywords: "" };
   const wake = { label: "Wake api", vmId: "one", action: "wake", keywords: "resume" } as const;
   for (const verb of ["wake", "resume"]) {
     const vm = { label: `${verb}-api-server`, vmId: "two", keywords: "" };
     const repo = { ...vm, label: "backend", alias: vm.label };
-    expect(searchCommands([api, wake, vm], verb)[0]).toBe(vm);
+    expect(searchCommands([api, wake, vm], verb)[0]).toBe(wake);
     expect(searchCommands([api, wake, vm], `${verb} api`)).toEqual([vm, wake]);
     expect(searchCommands([api, wake, repo], `${verb} api`)).toEqual([repo, wake]);
+    expect(searchCommands([api, wake, vm], `please ${verb} api`)).toEqual([vm, wake]);
+    expect(searchCommands([api, wake, repo], `please, ${verb} api`)).toEqual([repo, wake]);
     expect(searchCommands([api, wake], `${verb} api`)).toEqual([wake]);
+  }
+});
+
+test("a wake shortcut does not hide a matching session on another VM", () => {
+  const api = { label: "api", vmId: "one", keywords: "" };
+  const wake = { label: "Wake api", vmId: "one", action: "wake", keywords: "resume" } as const;
+  const session = { label: "backend", vmId: "two", keywords: "two Instabox Wake API rollout" };
+  for (const query of ["wake api", "please wake api"]) {
+    expect(searchCommands([api, wake, session], query)).toEqual([session, wake]);
   }
 });

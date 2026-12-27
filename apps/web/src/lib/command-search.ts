@@ -64,6 +64,7 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     logs: words.includes("logs") || words.includes("log"),
     new: words.some((word) => /^(new|create|launch|provision)$/.test(word)),
   };
+  const namedWake = requested.wake && argument !== "";
 
   // A literal name like "open-api" wins over the parsed "api". Also preserve abbreviated
   // lookups such as "wake api" for "wake-api-server" before considering a wake shortcut.
@@ -74,14 +75,14 @@ export function searchCommands<T extends Searchable>(items: T[], search: string)
     const values = names.map(literalWords);
     if (values.includes(fullName)) return 3;
     if (values.includes(parsedName)) return 2;
-    if (!requested.wake) return 0;
-    const fuzzy = Math.max(...values.map((name) => defaultFilter(name, fullName)));
-    return fuzzy >= 0.08 ? 1 + fuzzy : 0;
+    if (!namedWake) return 0;
+    const fuzzy = Math.max(...values.map((name) => defaultFilter(name, parsedName)));
+    if (fuzzy >= 0.08) return 1 + fuzzy;
+    return literalWords(item.keywords).includes(parsedName) ? 1 : 0;
   }
 
   // Resolve the name against all VMs before considering which ones can wake. An unavailable
   // or ambiguous target should open its details, never start another VM with a similar name.
-  const namedWake = requested.wake && argument !== "";
   const wakeName = namedWake ? literalWords(verb === "wake" ? argument.replace(/^up /, "") : argument) : "";
   if (namedWake) {
     const navigation = ranked(items, navigationScore);
