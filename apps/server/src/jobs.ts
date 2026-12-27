@@ -60,12 +60,12 @@ export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; fleet: Fl
           traffic.record({ kind: "system", operation: "watch reclaims", status: "error", reason: error instanceof Error ? error.message : String(error) });
         }),
     },
-    // Thread images kept for sleeping VMs that no device asked for in a day, and uploads past their day.
+    // Thread files kept for sleeping VMs that no device asked for in a day, and uploads past their day.
     {
       name: "clear kept files",
       everyMs: 60 * 60_000,
       run: async () => {
-        hub.images.sweep();
+        hub.assets.sweep();
         hub.attachments.sweep();
       },
     },

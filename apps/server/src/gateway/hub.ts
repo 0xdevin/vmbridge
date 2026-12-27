@@ -26,7 +26,7 @@ import type { FileTrees, Worktree } from "./files.ts";
 import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
-import { KeptImages } from "./kept-images.ts";
+import { KeptAssets } from "./kept-assets.ts";
 import { SmallerImages } from "./smaller-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { mcpServers } from "./mcp-gateway.ts";
@@ -258,8 +258,8 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly previewProfiles = new PreviewProfiles(this);
   /** Each project's logo, kept for while its VMs sleep. */
   readonly icons: ProjectIcons;
-  /** Images threads show, kept for while their VMs sleep. */
-  readonly images: KeptImages;
+  /** Files threads show, kept for while their VMs sleep. */
+  readonly assets: KeptAssets;
   readonly smallerImages = new SmallerImages();
   readonly webhooks: Webhooks;
   readonly workflows: Workflows;
@@ -279,7 +279,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.setMaxListeners(0);
     this.attachments = new Attachments(store.db);
     this.icons = new ProjectIcons(store.db);
-    this.images = new KeptImages(store.db, this.smallerImages);
+    this.assets = new KeptAssets(store.db, this.smallerImages, store.encryption);
     this.reported = new Map([...store.snapshots<Shell>("shell")].map(([vmId, shell]) => [vmId, this.owned(vmId, shell)]));
     for (const vmId of this.reported.keys()) this.overlay(vmId);
     this.configs = store.snapshots<ServerConfig>("config");

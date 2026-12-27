@@ -30,6 +30,7 @@ function fakeVm() {
       minted++;
       return { attachmentId: `pending-00000000-0000-4000-8000-00000000000${minted}`, relativeUrl: `/api/attachments/upload/vmtoken${minted}`, expiresAt: 1 };
     }
+    if (tag === "projects.readFile") return { relativePath: payload.relativePath, contents: "a,b\n1,2\n", byteLength: 8, truncated: false };
     if (tag === "assets.createUrl") return { relativeUrl: "/api/assets/payload.signature/image.png", expiresAt: 2, sourcePath: "/workspace/a.png", ...assetAnswer };
     return { from: tag, payload };
   };
@@ -90,9 +91,9 @@ function setup(backends: Record<string, Backend | undefined>, capabilities?: Wir
   let open = true;
   const client: RpcClient = { clientId: "c1", cancels: new Map(), send: (frame) => sent.push(frame as Wire), open: () => open };
   let id = 0;
-  const call = async (tag: string, payload: Wire) => {
+  const call = async (tag: string, payload: Wire, caller = client) => {
     const requestId = ++id;
-    await rpc.handle(client, { _tag: "Request", id: requestId, tag, payload });
+    await rpc.handle(caller, { _tag: "Request", id: requestId, tag, payload });
     for (let tries = 0; tries < 20 && !sent.some((frame) => frame.requestId === requestId); tries++) await Bun.sleep(0);
     return sent.find((frame) => frame.requestId === requestId)!.exit as Wire;
   };
@@ -295,8 +296,8 @@ describe("attachments through VM Bridge", () => {
   test("asset URLs come from the attachment's VM and point at VM Bridge, which relays them", async () => {
     const vm1 = fakeVm();
     const vm2 = fakeVm();
-    // Not an image, so VM Bridge keeps no copy of it.
-    vm1.serve(() => new Response("pdf", { headers: { "content-type": "application/pdf", "cache-control": "private, max-age=3600" } }));
+    // Too large to keep. Only the client's range needs to come through.
+    vm1.serve(() => new Response(null, { headers: { "content-type": "application/pdf", "content-length": String(51 * 1024 * 1024) } }));
     vm2.serve(() => new Response("pdf", { headers: { "content-type": "application/pdf" } }));
     const { call, fetch, close } = setup({ vm1: vm1.backend, vm2: vm2.backend });
     const minted = value(await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555` } }));
@@ -306,9 +307,10 @@ describe("attachments through VM Bridge", () => {
     await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: "thread-one-11111111-2222-4333-8444-555555555555-pdf" } });
     expect(vm2.requests.map((request) => request.tag)).toEqual(["assets.createUrl"]);
 
+    vm1.serve(() => new Response("pd", { status: 206, headers: { "content-type": "application/pdf", "cache-control": "private, max-age=3600" } }));
     const file = await fetch(String(minted.relativeUrl), { headers: { range: "bytes=0-1" } });
-    expect(await file.text()).toBe("pdf");
-    // Looked at once to see it is no image, then relayed with the client's range.
+    expect(await file.text()).toBe("pd");
+    // Looked at once for the length, then relayed with the client's range.
     expect(vm1.assets).toEqual([
       { path: "/api/assets/payload.signature/image.png", range: null },
       { path: "/api/assets/payload.signature/image.png", range: "bytes=0-1" },
@@ -355,16 +357,153 @@ describe("attachments through VM Bridge", () => {
     close();
   });
 
-  test("a sleeping VM is not woken for an asset, and an unknown pending upload reads as missing", async () => {
-    const vm1 = fakeVm();
-    const { call, fetch, close, woken } = setup({ vm2: vm1.backend });
-    const asleep = await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555` } });
-    expect(failure(asleep)).toContain("This VM is asleep.");
+  test("a missing file wakes only its VM on an authorized request, never on a public URL or a view-only device", async () => {
+    const vm = fakeVm();
+    const { store, hub, client, call, fetch, close, woken } = setup({});
+    store.updateVm("vm1", { state: "sleeping" });
+    hub.fleet.ensure = async (id) => {
+      woken.push(id);
+      return vm.backend;
+    };
+    const resource = { _tag: "attachment", attachmentId: `${threadUuid}-11111111-2222-4333-8444-555555555555` };
     expect((await fetch("/api/assets/vm1.payload.signature/image.png")).status).toBe(404);
+    const viewer = { ...client, access: { level: "view" as const, projects: null } };
+    expect(failure(await call("assets.createUrl", { resource }, viewer))).toContain("asleep");
     expect(woken).toEqual([]);
 
     const missing = await call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: "pending-11111111-2222-4333-8444-555555555555" } });
     expect(missing.cause).toEqual([{ _tag: "Fail", error: expect.objectContaining({ _tag: "AssetAttachmentNotFoundError" }) }]);
+    expect(woken).toEqual([]);
+    const url = value(await call("assets.createUrl", { resource })).relativeUrl;
+    expect(await (await fetch(String(url))).text()).toBe("png");
+    expect(value(await call("assets.createUrl", { resource }, viewer)).relativeUrl).toBe(url);
+    expect(woken).toEqual(["vm1"]);
+    close();
+  });
+
+  test("leaving during a file wake releases the VM without requesting the file", async () => {
+    const vm = fakeVm();
+    const { rpc, hub, client, close } = setup({});
+    let released = false;
+    hub.fleet.lease = () => () => { released = true; };
+    const wake = Promise.withResolvers<Backend>();
+    hub.fleet.ensure = () => wake.promise;
+    const resource = { _tag: "media-file", threadId: threadUuid, path: "clip.mp4" };
+    const pending = rpc.handle(client, { _tag: "Request", id: 1, tag: "assets.createUrl", payload: { resource } });
+    await rpc.handle(client, { _tag: "Interrupt", requestId: 1 });
+    wake.resolve(vm.backend);
+    await pending;
+    expect(released).toBe(true);
+    expect(vm.requests).toEqual([]);
+    close();
+  });
+
+  test("a video still plays and seeks across chunks while asleep", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { call, fetch, close, woken } = setup(backends);
+    const resource = { _tag: "media-file", threadId: threadUuid, path: "/workspace/movie.mp4" };
+    const boundary = 1024 * 1024;
+    const video = new Uint8Array(11 * boundary + 20);
+    video.set([1, 2, 3, 4], boundary - 2);
+    video.set([5, 6], video.length - 2);
+    vm.answerAssets({ relativeUrl: "/api/assets/payload.signature/movie.mp4", fileRevision: "v1" });
+    vm.serve(() => new Response(video, { headers: { "content-type": "video/mp4" } }));
+    const url = String(value(await call("assets.createUrl", { resource })).relativeUrl);
+    backends.vm1 = undefined;
+    const head = await fetch(url, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-type")).toBe("video/mp4");
+    expect(head.headers.get("content-length")).toBe(String(video.length));
+    expect(head.headers.get("accept-ranges")).toBe("bytes");
+    expect(await head.text()).toBe("");
+    const part = await fetch(url, { headers: { range: `bytes=${boundary - 2}-${boundary + 1}` } });
+    expect(part.status).toBe(206);
+    expect(part.headers.get("content-range")).toBe(`bytes ${boundary - 2}-${boundary + 1}/${video.length}`);
+    expect(part.headers.get("content-length")).toBe("4");
+    expect([...await part.bytes()]).toEqual([1, 2, 3, 4]);
+    for (const range of ["bytes=-2", `bytes=${video.length - 2}-`]) {
+      expect([...await (await fetch(url, { headers: { range } })).bytes()]).toEqual([5, 6]);
+    }
+    const invalid = await fetch(url, { headers: { range: `bytes=${video.length}-` } });
+    expect(invalid.status).toBe(416);
+    expect(invalid.headers.get("content-range")).toBe(`bytes */${video.length}`);
+    expect(value(await call("assets.createUrl", { resource })).relativeUrl).toBe(url);
+    const save = value(await call("assets.createUrl", { resource: { ...resource, disposition: "attachment" } }));
+    const download = await fetch(String(save.relativeUrl));
+    expect(download.headers.get("content-disposition")).toBe("attachment");
+    expect(Buffer.compare(await download.bytes(), video)).toBe(0);
+    expect(woken).toEqual([]);
+    expect(vm.assets).toHaveLength(1);
+    close();
+  });
+
+  test("a spreadsheet, a CSV download and an HTML preview keep their bytes and headers while asleep", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { call, fetch, close, woken } = setup(backends);
+    for (const [name, type] of [
+      ["results.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+      ["data.csv", "text/csv; charset=utf-8"],
+      ["page.html", "text/html"],
+    ] as const) {
+      backends.vm1 = vm.backend;
+      const resource = { _tag: "draft-workspace-file", cwd: "/vms/vm1/workspace", path: name };
+      const disposition = name === "page.html" ? "inline" : `attachment; filename="${name}"`;
+      const data = bytes(1027);
+      vm.answerAssets({ relativeUrl: `/api/assets/payload.signature/${name}`, fileRevision: "v1" });
+      vm.serve(() => new Response(data, { headers: { "content-type": type, "content-disposition": disposition } }));
+      const minted = value(await call("assets.createUrl", { resource }));
+      backends.vm1 = undefined;
+      expect(value(await call("assets.createUrl", { resource })).relativeUrl).toBe(minted.relativeUrl);
+      const file = await fetch(String(minted.relativeUrl));
+      expect(await file.bytes()).toEqual(data);
+      expect(file.headers.get("content-type")).toBe(type);
+      expect(file.headers.get("content-disposition")).toBe(disposition);
+      expect(file.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(file.headers.get("content-security-policy")).toContain("sandbox");
+    }
+    expect(woken).toEqual([]);
+    close();
+  });
+
+  test("a partial response cannot replace a changed file or leave its old copy available", async () => {
+    const vm = fakeVm();
+    const { call, fetch, close } = setup({ vm1: vm.backend });
+    const resource = { _tag: "media-file", threadId: threadUuid, path: "clip.mp4" };
+    vm.answerAssets({ relativeUrl: "/api/assets/payload.signature/clip.mp4", fileRevision: "1" });
+    vm.serve(() => new Response("clip", { headers: { "content-type": "video/mp4" } }));
+    const first = value(await call("assets.createUrl", { resource }));
+    vm.answerAssets({ fileRevision: "2", relativeUrl: "/api/assets/payload.signature/clip.mp4" });
+    vm.serve(() => new Response("cl", { status: 206, headers: { "content-type": "video/mp4" } }));
+    expect(value(await call("assets.createUrl", { resource })).relativeUrl).toBe("/api/assets/vm1.payload.signature/clip.mp4");
+    expect((await fetch(String(first.relativeUrl))).status).toBe(404);
+    close();
+  });
+
+  test("a CSV preview uses its last read while asleep and wakes on a miss", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { call, close, woken, hub, client, store } = setup(backends);
+    store.insertProject({ id: "app", url: "https://github.com/acme/app.git", branch: "main", title: "App", createdAt: 0 });
+    store.addProjectVm("app", "vm1");
+    store.setCheckout("app", "vm1", "/workspace/app");
+    const input = { cwd: "/projects/app/app", relativePath: "results.csv" };
+    const first = value(await call("projects.readFile", input));
+    expect(first.contents).toBe("a,b\n1,2\n");
+    woken.length = 0;
+    backends.vm1 = undefined;
+    expect(value(await call("projects.readFile", input))).toEqual(first);
+    const viewer = { ...client, access: { level: "view" as const, projects: null } };
+    expect(value(await call("projects.readFile", input, viewer))).toEqual(first);
+    expect(failure(await call("projects.readFile", { ...input, relativePath: "other.csv" }, viewer))).toContain("asleep");
+    expect(woken).toEqual([]);
+    hub.fleet.ensure = async (id) => {
+      woken.push(id);
+      return vm.backend;
+    };
+    expect(value(await call("projects.readFile", { ...input, relativePath: "other.csv" })).relativePath).toBe("other.csv");
+    expect(woken).toEqual(["vm1"]);
     close();
   });
 
@@ -471,11 +610,14 @@ describe("attachments through VM Bridge", () => {
     const large = value(await call("assets.createUrl", { resource: { _tag: "tool-output-image", threadId: threadUuid, itemId: "item1", index: 0 } }));
     expect(large.relativeUrl).toBe("/api/assets/vm1.payload.signature/image.png");
 
-    expect(hub.images.sweep(Date.now() + 23 * 60 * 60_000)).toBe(0);
-    expect(hub.images.sweep(Date.now() + 25 * 60 * 60_000)).toBe(1);
+    expect(hub.assets.sweep(Date.now() + 23 * 60 * 60_000)).toBe(0);
+    expect(hub.assets.sweep(Date.now() + 25 * 60 * 60_000)).toBe(1);
     expect((await fetch(second)).status).toBe(404);
     backends.vm1 = undefined;
-    expect(failure(await call("assets.createUrl", { resource }))).toContain("This VM is asleep.");
+    hub.fleet.ensure = async () => vm1.backend;
+    vm1.serve(() => new Response("png3", { headers: { "content-type": "image/png" } }));
+    const refreshed = value(await call("assets.createUrl", { resource }));
+    expect(await (await fetch(String(refreshed.relativeUrl))).text()).toBe("png3");
     close();
   });
 

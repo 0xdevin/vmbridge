@@ -1,0 +1,249 @@
+import type { Encryption } from "../encryption.ts";
+import type { Sql } from "../sql.ts";
+import type { Backend } from "../vm/backend.ts";
+import { assetPrefix, maxUploadBytes, relayedAsset } from "./attachments.ts";
+import { keptIconHeaders } from "./icons.ts";
+import type { SmallerImages } from "./smaller-images.ts";
+import type { Wire } from "./types.ts";
+
+/** Stands where a VM ID goes in an asset URL. The random ID after it names one immutable copy. */
+export const keptOwner = "kept";
+const downloadPrefix = "download.";
+const keepMs = 24 * 60 * 60_000;
+const maxImageBytes = 10 * 1024 * 1024;
+/** Durable Object SQL takes at most 2 MB in one value. */
+const chunkBytes = 1024 * 1024;
+const fixed = new Set(["attachment", "tool-output-image"]);
+const changing = new Set(["workspace-file", "media-file", "draft-workspace-file"]);
+const t3AssetUrl = /^\/api\/assets\/[\w.-]+\/([^/\\?#\s]+)$/;
+
+interface Kept {
+  id: string;
+  name: string;
+  contentType: string;
+  disposition: string | null;
+  policy: string | null;
+  size: number;
+  revision: string | null;
+  answer: string;
+}
+
+/**
+ * Keep files when T3 mints their URLs. A client may reuse one for half an hour, even after the VM sleeps.
+ * The original image tables already store arbitrary bytes in ordered chunks, so old image links keep working.
+ */
+export class KeptAssets {
+  private readonly fetching = new Map<string, { revision: string | null; result: Promise<Wire | undefined> }>();
+
+  constructor(
+    private readonly db: Sql,
+    private readonly smaller: SmallerImages,
+    private readonly encryption: Encryption,
+  ) {}
+
+  static key(resource: Wire) {
+    const tag = resource._tag;
+    if (typeof tag !== "string" || (!fixed.has(tag) && !changing.has(tag))) return undefined;
+    // A live app document carries a proof signed for its original URL.
+    if (resource.renderIntent === "mcp-app") return undefined;
+    return JSON.stringify(resource, Object.keys(resource).sort());
+  }
+
+  static fixed(resource: Wire) {
+    return fixed.has(String(resource._tag));
+  }
+
+  /** Saving a preview requests the same bytes with a download disposition. Never make a download render inline. */
+  download(resource: Wire) {
+    const { disposition, ...preview } = resource;
+    if (disposition !== "attachment") return undefined;
+    const key = KeptAssets.key(resource._tag === "attachment" ? { ...preview, disposition: "inline" } : preview);
+    return key ? this.answer(key, true) : undefined;
+  }
+
+  answer(key: string, download = false): Wire | undefined {
+    const kept = this.db.one<Kept>("SELECT id, name, answer, content_type AS contentType FROM kept_images WHERE key = ?", key);
+    if (!kept) return undefined;
+    this.db.run("UPDATE kept_images SET used_at = ? WHERE key = ?", Date.now(), key);
+    // Only PNGs need a smaller copy. In particular, minting a video URL must not read the video back into memory.
+    if (!download && kept.contentType === "image/png") void this.smaller.of(kept.id, () => this.bytes(kept.id, kept.contentType));
+    const token = download ? downloadPrefix + kept.id : kept.id;
+    return { ...(JSON.parse(kept.answer) as Wire), relativeUrl: `${assetPrefix}${keptOwner}.${token}/${kept.name}`, expiresAt: Date.now() + 60 * 60_000 };
+  }
+
+  forget(key: string) {
+    this.fetching.delete(key);
+    this.db.run("DELETE FROM kept_images WHERE key = ?", key);
+  }
+
+  keep(key: string, resource: Wire, answer: Wire, backend: Pick<Backend, "http">): Promise<Wire | undefined> {
+    const revision = typeof answer.fileRevision === "string" ? answer.fileRevision : null;
+    const kept = this.db.one<Kept>("SELECT revision FROM kept_images WHERE key = ?", key);
+    if (kept && kept.revision === revision && (revision !== null || KeptAssets.fixed(resource))) return Promise.resolve(this.answer(key));
+    // A changed file that is now too large or unreadable must not bring back an older version during sleep.
+    if (kept) this.forget(key);
+    const pending = this.fetching.get(key);
+    if (pending?.revision === revision) return pending.result;
+    const current = () => this.fetching.get(key)?.result === result;
+    const result: Promise<Wire | undefined> = this.fetch(key, revision, answer, backend, current).finally(() => {
+      if (current()) this.fetching.delete(key);
+    });
+    this.fetching.set(key, { revision, result });
+    return result;
+  }
+
+  private async fetch(key: string, revision: string | null, answer: Wire, backend: Pick<Backend, "http">, current: () => boolean) {
+    const relativeUrl = typeof answer.relativeUrl === "string" ? answer.relativeUrl : "";
+    const name = t3AssetUrl.exec(relativeUrl)?.[1];
+    if (!name || new URL(relativeUrl, "http://vm").pathname !== relativeUrl) return undefined;
+    try {
+      const response = await backend.http(relativeUrl, { signal: AbortSignal.timeout(60_000) });
+      const type = response.headers.get("content-type") || "application/octet-stream";
+      const mime = type.split(";")[0]!.trim().toLowerCase();
+      const image = mime.startsWith("image/");
+      const file = await readFile(response, image ? maxImageBytes : maxUploadBytes);
+      if (!file || !current()) return undefined;
+      const { relativeUrl: _, expiresAt: __, ...rest } = answer;
+      const id = crypto.randomUUID();
+      this.db.transaction(() => {
+        this.db.run(
+          "INSERT INTO kept_images (key, id, name, content_type, disposition, revision, answer, used_at, size_bytes, policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          key,
+          id,
+          name,
+          image ? mime : type,
+          response.headers.get("content-disposition"),
+          revision,
+          JSON.stringify(rest),
+          Date.now(),
+          file.size,
+          response.headers.get("content-security-policy"),
+        );
+        file.chunks.forEach((chunk, seq) => this.db.run("INSERT INTO kept_image_chunks (image_id, seq, data) VALUES (?, ?, ?)", id, seq, chunk));
+      });
+      return this.answer(key);
+    } catch {
+      // A file we cannot keep still has its original signed URL.
+      return undefined;
+    }
+  }
+
+  private bytes(id: string, type: string, start = 0, end = maxUploadBytes) {
+    const chunks = this.db.all<{ data: Uint8Array<ArrayBuffer> | ArrayBuffer }>(
+      "SELECT data FROM kept_image_chunks WHERE image_id = ? AND seq BETWEEN ? AND ? ORDER BY seq",
+      id,
+      Math.floor(start / chunkBytes),
+      Math.floor(end / chunkBytes),
+    );
+    const blob = new Blob(
+      chunks.map((chunk) => chunk.data),
+      { type },
+    );
+    const offset = start % chunkBytes;
+    return blob.slice(offset, offset + end - start + 1, type);
+  }
+
+  /** Read only the chunks a player needs. HEAD and unsatisfiable ranges need no bytes at all. */
+  file(token: string, request: Request) {
+    const download = token.startsWith(downloadPrefix);
+    const id = download ? token.slice(downloadPrefix.length) : token;
+    const kept = this.db.one<Kept>("SELECT content_type AS contentType, disposition, size_bytes AS size, policy FROM kept_images WHERE id = ?", id);
+    if (!kept) return undefined;
+    const { contentType, size } = kept;
+    const headers = new Headers(
+      contentType.startsWith("image/")
+        ? keptIconHeaders(contentType)
+        : {
+            "content-type": contentType,
+            "cache-control": "private, max-age=31536000, immutable",
+          },
+    );
+    if (kept.policy) headers.append("content-security-policy", kept.policy);
+    if (download) headers.set("content-disposition", "attachment");
+    else if (kept.disposition) headers.set("content-disposition", kept.disposition);
+    this.db.run("UPDATE kept_images SET used_at = ? WHERE id = ?", Date.now(), id);
+    if (!download && contentType === "image/png") return { body: this.bytes(id, contentType), headers };
+
+    const etag = `"${token}"`;
+    headers.set("etag", etag);
+    headers.set("accept-ranges", "bytes");
+    const validator = request.headers.get("if-range");
+    const range = request.method === "GET" && (!validator || validator === etag) ? /^bytes=(\d*)-(\d*)$/i.exec(request.headers.get("range") ?? "") : null;
+    let start = 0,
+      end = size - 1;
+    if (range && (range[1] || range[2])) {
+      start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+      if (range[1] && range[2]) end = Math.min(end, Number(range[2]));
+      if (start > end) {
+        headers.set("content-range", `bytes */${size}`);
+        return new Response(null, { status: 416, headers });
+      }
+      headers.set("content-range", `bytes ${start}-${end}/${size}`);
+    }
+    headers.set("content-length", String(end - start + 1));
+    const body = request.method === "HEAD" ? null : this.bytes(id, contentType, start, end);
+    return relayedAsset(new Response(body, { status: headers.has("content-range") ? 206 : 200, headers }));
+  }
+
+  /** T3 opens delimited sheets with projects.readFile. Other file reads include automatic probes for media. */
+  previewKey(input: Wire) {
+    if (input.allowMissing || input.encoding || typeof input.relativePath !== "string" || !/\.[ct]sv$/i.test(input.relativePath)) return undefined;
+    return JSON.stringify([input.cwd, input.relativePath]);
+  }
+
+  preview(vmId: string, key: string) {
+    const row = this.db.one<{ data: string }>("SELECT data FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key);
+    if (!row) return undefined;
+    this.db.run("UPDATE file_previews SET used_at = ? WHERE vm_id = ? AND key = ?", Date.now(), vmId, key);
+    try {
+      return JSON.parse(this.encryption.open(row.data, `preview:${vmId}:${key}`)) as Wire;
+    } catch {
+      this.db.run("DELETE FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key);
+      return undefined;
+    }
+  }
+
+  keepPreview(vmId: string, key: string, value: Wire | undefined) {
+    // Leave room for sealing the text under Durable Object SQL's 2 MB limit.
+    const text = value && typeof value.contents === "string" && value.exists !== false ? JSON.stringify(value) : undefined;
+    if (!text || Buffer.byteLength(text) > 1_400_000) {
+      this.db.run("DELETE FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key);
+      return;
+    }
+    const data = this.encryption.seal(text, `preview:${vmId}:${key}`);
+    this.db.run("INSERT OR REPLACE INTO file_previews (vm_id, key, data, used_at) VALUES (?, ?, ?, ?)", vmId, key, data, Date.now());
+  }
+
+  sweep(now = Date.now()) {
+    const previews = this.db.run("DELETE FROM file_previews WHERE used_at < ?", now - keepMs);
+    return previews + this.db.run("DELETE FROM kept_images WHERE used_at < ?", now - keepMs);
+  }
+}
+
+/** Build SQL-sized chunks directly so a large video never needs a second contiguous buffer. */
+async function readFile(response: Response, max: number) {
+  const length = response.headers.get("content-length");
+  if (response.status !== 200 || response.headers.has("content-range") || Number(length) > max) {
+    await response.body?.cancel();
+    return undefined;
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (response.body) {
+    for await (const part of response.body) {
+      if (size + part.length > max) return undefined;
+      let offset = 0;
+      while (offset < part.length) {
+        const start = size % chunkBytes;
+        if (start === 0) chunks.push(new Uint8Array(chunkBytes));
+        const count = Math.min(chunkBytes - start, part.length - offset);
+        chunks.at(-1)!.set(part.subarray(offset, offset + count), start);
+        offset += count;
+        size += count;
+      }
+    }
+  }
+  if (length !== null && Number(length) !== size) return undefined;
+  if (size % chunkBytes) chunks[chunks.length - 1] = chunks.at(-1)!.subarray(0, size % chunkBytes);
+  return { size, chunks };
+}

@@ -421,7 +421,7 @@ export const migrations = [
   `
   ALTER TABLE vms ADD COLUMN spot_capacity TEXT;
   `,
-  // Images threads show, kept for while their VMs sleep (see gateway/kept-images.ts). `key` is the resource as clients
+  // Files threads show, kept for while their VMs sleep (see gateway/kept-assets.ts). `key` is the resource as clients
   // name it, `id` names the copy in its URL, and `answer` is the rest of what T3 said about it. The bytes are in 1 MB
   // chunks, under Durable Object SQL's 2 MB limit. A copy unused for a day is deleted.
   `
@@ -722,6 +722,20 @@ export const migrations = [
   INSERT OR IGNORE INTO retired_snapshots (provider, snapshot)
     SELECT provider, snapshot FROM base_snapshots WHERE provider = 'instabox' AND snapshot IS NOT NULL;
   UPDATE base_snapshots SET snapshot = NULL, stamp = NULL, created_at = NULL WHERE provider = 'instabox';
+  `,
+  // Thread files now include video and documents. Record the length for seeking without loading the whole file.
+  // CSV and TSV previews arrive as text over RPC. Keep their replies encrypted and scoped to the VM.
+  `
+  ALTER TABLE kept_images ADD COLUMN size_bytes INTEGER;
+  ALTER TABLE kept_images ADD COLUMN policy TEXT;
+  UPDATE kept_images SET size_bytes = (SELECT SUM(length(data)) FROM kept_image_chunks WHERE image_id = kept_images.id);
+  CREATE TABLE file_previews (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    data TEXT NOT NULL,
+    used_at INTEGER NOT NULL,
+    PRIMARY KEY (vm_id, key)
+  );
   `,
 ];
 
