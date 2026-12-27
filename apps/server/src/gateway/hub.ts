@@ -2356,6 +2356,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private async keepReplyFile(backend: Backend, vmId: string, threadId: string, cwd: string | undefined, projectId: string | undefined, resource: Wire) {
     const { signal } = this.stopFileSaves;
     const attachment = str(resource.attachmentId);
+    const requestedDownload = resource.disposition === "attachment";
     if (attachment && !this.attachmentThreads(attachment).includes(threadId)) return;
     let answer: Wire;
     try {
@@ -2372,6 +2373,8 @@ export class Hub extends EventEmitter<HubEvents> {
       const input = { cwd, relativePath: path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path };
       const key = this.assets.previewKey(input, projectId);
       if (key) {
+        // T3 may have required a download for a file type the reply scanner did not recognize.
+        if (!requestedDownload) this.assets.linkPreview(vmId, key, threadId);
         const value = await backend.call<Wire>("projects.readFile", { ...input, allowMissing: true }, 10_000, signal).catch(() => undefined);
         if (signal.aborted) return;
         this.assets.keepPreview(vmId, key, value);

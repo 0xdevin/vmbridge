@@ -1283,6 +1283,9 @@ export class Rpc {
       const live = backend ?? (await Promise.race([this.hub.fleet.ensure(vmId, waiting.signal), interrupted.promise]));
       if (!live || waiting.signal.aborted || !call.client.open()) return;
       checkAccess();
+      // A wake may have changed the thread's checkout, even for a reader allowed in both projects.
+      const liveFile = backend ? file : this.hub.assetResource(vmId, resource);
+      const liveKey = KeptAssets.key(liveFile, vmId);
       // A stalled T3 must not hold a VM awake indefinitely.
       const signal = AbortSignal.any([waiting.signal, AbortSignal.timeout(60_000)]);
       const pending = Promise.withResolvers<Frame>();
@@ -1298,12 +1301,13 @@ export class Rpc {
       checkAccess();
       const result = exit.exit as Wire | undefined;
       if (result?._tag !== "Success") {
-        if (key && !KeptAssets.fixed(resource)) this.hub.assets.forget(key);
+        if (liveKey && !KeptAssets.fixed(resource)) this.hub.assets.forget(liveKey);
         return call.client.send({ ...(this.hub.out(exit, vmId) as Wire), requestId: call.id });
       }
       const value = this.hub.out(result.value, vmId) as Wire;
       // A failed background copy must not prevent using T3's live signed link.
-      const asset = key ? await Promise.race([this.hub.assets.keep(vmId, file, value, live).catch(() => undefined), interrupted.promise]) : undefined;
+      const unchanged = liveKey && liveKey === KeptAssets.key(this.hub.assetResource(vmId, resource), vmId);
+      const asset = unchanged ? await Promise.race([this.hub.assets.keep(vmId, liveFile, value, live).catch(() => undefined), interrupted.promise]) : undefined;
       checkAccess();
       if (!waiting.signal.aborted && call.client.open()) this.reply(call, asset ?? { ...value, relativeUrl: relayedAssetUrl(vmId, value.relativeUrl) });
     } catch (error) {
@@ -1940,7 +1944,7 @@ export class Rpc {
     const canRead = () => tag !== "projects.readFile" || this.fence.canReadFile(client.access, payload, vmId);
     if (!canRead()) throw new NotAllowed(refusedProject);
     // Capture the authorized checkout before the read. A worktree can change projects while the VM answers.
-    const preview = tag === "projects.readFile" ? this.hub.readPreview(vmId, payload, routed.payload) : undefined;
+    let preview = tag === "projects.readFile" ? this.hub.readPreview(vmId, payload, routed.payload) : undefined;
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
       if (preview) {
@@ -1969,6 +1973,7 @@ export class Rpc {
       const backend = await this.hub.fleet.ensure(vmId, launching || preview ? signal : undefined);
       check();
       if (!canRead()) throw new NotAllowed(refusedProject);
+      if (!awake && preview) preview = this.hub.readPreview(vmId, payload, routed.payload);
       const refused = refusal(tag, payload, this.hub.nativeConfig(vmId));
       if (refused) throw new Error(refused);
       progress("Preparing the workspace");

@@ -12,7 +12,7 @@ import type { Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
-import type { Backend } from "../src/vm/backend.ts";
+import { T3Rejected, type Backend } from "../src/vm/backend.ts";
 import { testEncryption } from "./key.ts";
 
 const unmeasured = { get: () => null, lastDisk: () => null };
@@ -807,11 +807,15 @@ describe("attachments through VM Bridge", () => {
     store.addProjectVm("app", "vm1");
     store.setCheckout("app", "vm1", "/workspace/app");
     const thread = { id: threadUuid, projectId: "app", worktreePath: "/workspace/wt" };
-    const projection = { thread, messages: [{ role: "assistant", text: "[Movie](movie.mp4) [Notes](notes.txt) [Sheet](data.csv)" }] };
+    const projection = { thread, messages: [{ role: "assistant", text: "[Movie](movie.mp4) [Notes](notes.txt) [Sheet](data.csv) [Config](notes.ini)" }] };
     vm.backend.json = async <T>() => ({ projection }) as T;
     const invoke = vm.backend.call.bind(vm.backend);
     vm.backend.call = async <T>(tag: string, input: unknown) => {
       if (tag === "projects.readFile") throw new Error("preview unavailable");
+      if (tag === "assets.createUrl") {
+        const { resource } = input as { resource: Wire };
+        if (resource.path === "/workspace/wt/notes.ini" && !resource.disposition) throw new T3Rejected(tag, "vm1");
+      }
       return invoke<T>(tag, input);
     };
     await hub.fleet.onConnect("vm1", vm.backend);
@@ -839,6 +843,8 @@ describe("attachments through VM Bridge", () => {
     expect(woken).toEqual(["vm1", "vm1"]);
     expect(value(await call("projects.readFile", { ...input, relativePath: "data.csv" })).relativePath).toBe("data.csv");
     expect(woken).toEqual(["vm1", "vm1", "vm1"]);
+    expect(value(await call("projects.readFile", { ...input, relativePath: "notes.ini" }))?.relativePath).toBe("notes.ini");
+    expect(woken).toHaveLength(4);
     close();
   });
 
@@ -951,6 +957,15 @@ describe("attachments through VM Bridge", () => {
     expect(wakes).toBe(1);
     expect(failure(result)).toContain("EnvironmentAuthorizationError");
     expect(vm.requests.some(({ tag }) => tag === "assets.createUrl")).toBe(false);
+
+    // A reader allowed in both projects may fetch the file, but the old project cannot reuse it.
+    vm.report({ kind: "thread.updated", thread, location: "active" });
+    backends.vm1 = undefined;
+    expect(value(await call("assets.createUrl", { resource })).relativeUrl).toContain("/kept.");
+    backends.vm1 = undefined;
+    expect(hub.hasSavedReply(threadUuid)).toBe(true);
+    vm.report({ kind: "thread.updated", thread, location: "active" });
+    expect(hub.hasSavedReply(threadUuid)).toBe(false);
     close();
   });
 
