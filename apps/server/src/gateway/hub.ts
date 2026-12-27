@@ -2257,13 +2257,14 @@ export class Hub extends EventEmitter<HubEvents> {
    * Use the shell row that triggered the read. The pre-sleep check can see a completed run before the
    * subscription reports it, and its files must be saved along with the transcript.
    */
-  cacheProjection(threadId: string, vmId: string, projection: unknown, shellRow = this.rowOf(vmId, threadId)) {
+  cacheProjection(threadId: string, vmId: string, projection: unknown, row?: Row) {
     const value = projection as Projection | null;
     if (value?.thread?.id !== threadId || this.store.threadVm(threadId) !== vmId) return;
-    const stamp = shellRow ? threadStamp(shellRow) : null;
+    const stamp = row ? threadStamp(row) : null;
     if (!this.store.saveProjection(threadId, vmId, value.updatedAt ?? null, stamp, value)) return;
+    // A device reading a transcript must not start transfers or delay sleep. Only saves triggered by the VM do that.
+    if (!row) return;
     const backend = this.fleet.backend(vmId);
-    const row = shellRow ?? value.thread;
     if (!backend || isWorking(row) || isWorking(value.thread)) return;
     const cwd = this.threadRoot(vmId, row) ?? this.threadRoot(vmId, value.thread) ?? undefined;
     const projectId = str(row.projectId);
@@ -2301,6 +2302,13 @@ export class Hub extends EventEmitter<HubEvents> {
   private threadRoot(vmId: string, row: Row) {
     const project = str(row.projectId);
     return str(row.worktreePath) ?? (project ? this.workspaceRoot(vmId, project) : undefined);
+  }
+
+  hasSavedReply(threadId: string) {
+    const vmId = this.store.threadVm(threadId);
+    if (!vmId) return false;
+    const row = this.vmThreads(vmId).find((thread) => thread.id === threadId);
+    return this.assets.hasReply(threadId, vmId, str(row?.projectId), (row && this.threadRoot(vmId, row)) ?? undefined);
   }
 
   /** Match raw Markdown paths, client-visible project paths, and paths relative to the thread's worktree. */
@@ -2346,7 +2354,7 @@ export class Hub extends EventEmitter<HubEvents> {
       const input = { cwd, relativePath: path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path };
       const key = this.assets.previewKey(input, projectId);
       if (key) {
-        const value = await backend.call<Wire>("projects.readFile", input, 10_000, signal).catch(() => undefined);
+        const value = await backend.call<Wire>("projects.readFile", { ...input, allowMissing: true }, 10_000, signal).catch(() => undefined);
         if (signal.aborted) return;
         this.assets.keepPreview(vmId, key, value);
       }

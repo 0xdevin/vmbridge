@@ -1869,7 +1869,7 @@ export class Rpc {
       // every 10 minutes) can wake its VM. Leave it asleep when the user can already read the thread's files.
       const visited = payload.type === "thread.visit" ? str(payload.threadId) : undefined;
       if (visited) this.visitedThreads.set(client.clientId, visited);
-      if (visited && payload.opened === true && !this.hub.assets.hasReply(visited)) this.hub.prewakeThread(visited, "thread opened");
+      if (visited && payload.opened === true && !this.hub.hasSavedReply(visited)) this.hub.prewakeThread(visited, "thread opened");
       return;
     }
     const requestId = String(call.id);

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import type { Encryption } from "../encryption.ts";
 import type { Sql } from "../sql.ts";
 import type { Backend } from "../vm/backend.ts";
@@ -42,6 +43,10 @@ export class KeptAssets {
     private readonly stopping: AbortSignal,
   ) {}
 
+  private static workspace(vmId: string, projectId: unknown, root: unknown) {
+    return JSON.stringify([vmId, projectId, root]);
+  }
+
   static key(resource: Wire, vmId: string | null) {
     const tag = resource._tag;
     if (typeof tag !== "string" || (!fixed.has(tag) && !changing.has(tag))) return undefined;
@@ -54,7 +59,7 @@ export class KeptAssets {
     }
     const key = JSON.stringify(resource, Object.keys(resource).sort());
     // A moved thread or a second checkout can have different bytes at the same path.
-    return fixed.has(tag) ? key : vmId ? `${vmId}:${key}` : undefined;
+    return fixed.has(tag) ? key : vmId ? `${KeptAssets.workspace(vmId, resource.projectId, resource.workspaceRoot)}:${key}` : undefined;
   }
 
   static fixed(resource: Wire) {
@@ -80,12 +85,20 @@ export class KeptAssets {
     this.db.run("UPDATE kept_images SET used_at = ? WHERE key = ?", Date.now(), key);
     // Only PNGs need a smaller copy. In particular, minting a video URL must not read the video back into memory.
     if (!download && kept.contentType === "image/png") void this.smaller.of(kept.id, () => this.bytes(kept.id, kept.contentType));
-    const token = download ? downloadPrefix + kept.id : kept.id;
-    return { ...(JSON.parse(kept.answer) as Wire), relativeUrl: `${assetPrefix}${keptOwner}.${token}/${kept.name}`, expiresAt: Date.now() + 60 * 60_000 };
+    const expiresAt = Date.now() + 60 * 60_000;
+    let token = download ? downloadPrefix + kept.id : kept.id;
+    // Existing image URLs are immutable. Other files get short-lived links independent of the saved copy.
+    if (!kept.contentType.startsWith("image/")) {
+      const payload = `${token}.${expiresAt}`;
+      token = `${payload}.${this.encryption.fingerprint("kept:" + payload)}`;
+    }
+    return { ...(JSON.parse(kept.answer) as Wire), relativeUrl: `${assetPrefix}${keptOwner}.${token}/${kept.name}`, expiresAt };
   }
 
-  hasReply(threadId: string) {
-    return !!this.db.one("SELECT 1 FROM kept_images WHERE thread_id = ? LIMIT 1", threadId);
+  hasReply(threadId: string, vmId: string, projectId: string | undefined, root: string | undefined) {
+    // Fixed attachments follow their thread. Workspace files only count in the checkout that supplied them.
+    const prefix = KeptAssets.workspace(vmId, projectId, root) + ":";
+    return !!this.db.one("SELECT 1 FROM kept_images WHERE thread_id = ? AND (substr(key, 1, 1) = '{' OR instr(key, ?) = 1) LIMIT 1", threadId, prefix);
   }
 
   /** Retire the lookup key but let readers keep using the immutable URL until the usual sweep. */
@@ -186,16 +199,29 @@ export class KeptAssets {
   /** Read only the chunks a player needs. HEAD and unsatisfiable ranges need no bytes at all. */
   file(token: string, request: Request) {
     const download = token.startsWith(downloadPrefix);
-    const id = download ? token.slice(downloadPrefix.length) : token;
-    const kept = this.db.one<Kept>("SELECT content_type AS contentType, disposition, size_bytes AS size, policy FROM kept_images WHERE id = ?", id);
-    if (!kept) return undefined;
+    const [id, expiry, signature, extra] = (download ? token.slice(downloadPrefix.length) : token).split(".");
+    if (!id || extra !== undefined) return undefined;
+    const now = Date.now();
+    if (expiry !== undefined) {
+      if (!(Number(expiry) > now) || !signature || !/^[a-f0-9]{64}$/.test(signature)) return undefined;
+      const payload = token.slice(0, token.lastIndexOf("."));
+      const expected = this.encryption.fingerprint("kept:" + payload);
+      if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return undefined;
+    }
+    const kept = this.db.one<Kept>(
+      `SELECT content_type AS contentType, disposition, policy,
+        COALESCE(size_bytes, (SELECT SUM(length(data)) FROM kept_image_chunks WHERE image_id = kept_images.id), 0) AS size
+       FROM kept_images WHERE id = ?`,
+      id,
+    );
+    if (!kept || (expiry === undefined && !kept.contentType.startsWith("image/"))) return undefined;
     const { contentType, size } = kept;
     const headers = new Headers(
       contentType.startsWith("image/")
         ? keptIconHeaders(contentType)
         : {
             "content-type": contentType,
-            "cache-control": "private, max-age=31536000, immutable",
+            "cache-control": `private, max-age=${Math.floor((Number(expiry) - now) / 1000)}, immutable`,
           },
     );
     if (kept.policy) headers.append("content-security-policy", kept.policy);
@@ -258,8 +284,10 @@ export class KeptAssets {
   }
 
   keepPreview(vmId: string, key: string, value: Wire | undefined) {
+    // A timeout or failed RPC says nothing about whether the last good copy is still usable.
+    if (!value) return;
     // Leave room for sealing the text under Durable Object SQL's 2 MB limit.
-    const text = value && typeof value.contents === "string" && value.exists !== false ? JSON.stringify(value) : undefined;
+    const text = typeof value.contents === "string" && value.exists !== false ? JSON.stringify(value) : undefined;
     if (!text || Buffer.byteLength(text) > 1_400_000) {
       this.db.run("DELETE FROM file_previews WHERE vm_id = ? AND key = ?", vmId, key);
       return;

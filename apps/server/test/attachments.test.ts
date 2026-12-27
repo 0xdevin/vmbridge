@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { crc32, deflateSync } from "node:zlib";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
@@ -529,7 +529,7 @@ describe("attachments through VM Bridge", () => {
     const invalid = await fetch(url, { headers: { range: `bytes=${video.length}-` } });
     expect(invalid.status).toBe(416);
     expect(invalid.headers.get("content-range")).toBe(`bytes */${video.length}`);
-    expect(value(await call("assets.createUrl", { resource })).relativeUrl).toBe(url);
+    expect(value(await call("assets.createUrl", { resource })).fileRevision).toBe("v1");
     const save = value(await call("assets.createUrl", { resource: { ...resource, disposition: "attachment" } }));
     const download = await fetch(String(save.relativeUrl));
     expect(download.headers.get("content-disposition")).toBe("attachment");
@@ -556,7 +556,7 @@ describe("attachments through VM Bridge", () => {
       vm.serve(() => new Response(data, { headers: { "content-type": type, "content-disposition": disposition } }));
       const minted = value(await call("assets.createUrl", { resource }));
       backends.vm1 = undefined;
-      expect(value(await call("assets.createUrl", { resource })).relativeUrl).toBe(minted.relativeUrl);
+      expect(value(await call("assets.createUrl", { resource })).fileRevision).toBe("v1");
       const file = await fetch(String(minted.relativeUrl));
       expect(await file.bytes()).toEqual(data);
       expect(file.headers.get("content-type")).toBe(type);
@@ -615,6 +615,7 @@ describe("attachments through VM Bridge", () => {
     vm.report({ kind: "thread.updated", thread: { ...thread, projectId: "new" }, location: "active" });
     file.resolve(new Response("old project", { headers: { "content-type": "application/pdf" } }));
     expect(value(await pending).relativeUrl).toContain("/kept.");
+    expect(hub.hasSavedReply(threadUuid)).toBe(false);
     backends.vm1 = undefined;
     const viewer = { ...client, access: { level: "view" as const, projects: ["new"] } };
     expect(failure(await call("assets.createUrl", { resource }, viewer))).toContain("asleep");
@@ -661,12 +662,117 @@ describe("attachments through VM Bridge", () => {
     const pending = hub.assets.keep("vm1", resource, answer, vm.backend, threadUuid);
     file.resolve(new Response("pdf"));
     expect((await pending)?.relativeUrl).toBe((await first)?.relativeUrl);
-    expect(hub.assets.hasReply(threadUuid)).toBe(true);
+    expect(hub.hasSavedReply(threadUuid)).toBe(true);
     const other = { ...resource, attachmentId: "thread-one-11111111-2222-4333-8444-555555555556" };
     vm.backend.http = async () => new Response("pdf");
     const saved = await hub.assets.keep("vm2", other, answer, vm.backend);
-    expect((await hub.assets.keep("vm2", other, answer, vm.backend, "Thread One"))?.relativeUrl).toBe(saved?.relativeUrl);
-    expect(hub.assets.hasReply("Thread One")).toBe(true);
+    expect(saved?.relativeUrl).toBeDefined();
+    vm.backend.http = async () => {
+      throw new Error("unexpected download");
+    };
+    expect((await hub.assets.keep("vm2", other, answer, vm.backend, "Thread One"))?.relativeUrl).toBeDefined();
+    expect(hub.hasSavedReply("Thread One")).toBe(true);
+    close();
+  });
+
+  test("a failed refresh from either the VM or a device leaves a readable CSV while asleep", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { hub, store, call, client, close, woken } = setup(backends);
+    store.insertProject({ id: "app", url: "https://github.com/acme/app.git", branch: "main", title: "App", createdAt: 0 });
+    store.addProjectVm("app", "vm1");
+    store.setCheckout("app", "vm1", "/workspace/wt");
+    const thread = { id: threadUuid, projectId: "app", worktreePath: "/workspace/wt" };
+    const projection = { thread, messages: [{ role: "assistant", text: "[Sheet](results.csv)" }] };
+    vm.backend.json = async <T>() => ({ projection }) as T;
+    await hub.fleet.onConnect("vm1", vm.backend);
+    vm.report({ kind: "snapshot", snapshot: { projects: [], threads: [thread] } });
+    await hub.saveBeforeSleep("vm1");
+    const input = { cwd: "/vms/vm1/workspace/wt", relativePath: "results.csv" };
+    const first = value(await call("projects.readFile", input));
+    expect(first.contents).toContain("1,2");
+    const invoke = vm.backend.call.bind(vm.backend);
+    vm.backend.call = async <T>(tag: string, input: unknown) => {
+      if (tag === "projects.readFile") throw new Error("timed out");
+      return invoke<T>(tag, input);
+    };
+    hub.cacheProjection(threadUuid, "vm1", projection, thread);
+    await hub.saveBeforeSleep("vm1");
+    const viewer = { ...client, access: { level: "view" as const, projects: null } };
+    woken.length = 0;
+    backends.vm1 = undefined;
+    expect(value(await call("projects.readFile", input, viewer))).toEqual(first);
+    backends.vm1 = vm.backend;
+    vm.backend.request = (_tag, _input, receive) => {
+      queueMicrotask(() => receive({ _tag: "Exit", exit: { _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "ProjectReadFileError" } }] } }));
+      return () => {};
+    };
+    expect(failure(await call("projects.readFile", input))).toContain("ProjectReadFileError");
+    woken.length = 0;
+    backends.vm1 = undefined;
+    expect(value(await call("projects.readFile", input, viewer))).toEqual(first);
+    expect(woken).toEqual([]);
+    // An explicit missing result is different from a timeout.
+    backends.vm1 = vm.backend;
+    vm.backend.call = async <T>(tag: string, input: unknown) => {
+      if (tag === "projects.readFile") return { exists: false, contents: "" } as T;
+      return invoke<T>(tag, input);
+    };
+    hub.cacheProjection(threadUuid, "vm1", projection, thread);
+    await hub.saveBeforeSleep("vm1");
+    backends.vm1 = undefined;
+    expect(failure(await call("projects.readFile", input, viewer))).toContain("asleep");
+    close();
+  });
+
+  test("reading a complete transcript cannot hold the VM awake to save its files", async () => {
+    const vm = fakeVm();
+    const { hub, close, store } = setup({ vm1: vm.backend });
+    let leases = 0;
+    hub.fleet.lease = () => {
+      leases++;
+      return () => {};
+    };
+    const thread = { id: threadUuid };
+    hub.cacheProjection(threadUuid, "vm1", { thread, messages: [{ role: "assistant", text: "[Movie](/workspace/movie.mp4)" }] });
+    await Bun.sleep(0);
+    expect(store.projection(threadUuid, "vm1")).toBeTruthy();
+    expect(leases).toBe(0);
+    expect(vm.assets).toEqual([]);
+    close();
+  });
+
+  test("expired and altered video links fail but a new link works while asleep", async () => {
+    const vm = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm.backend };
+    const { call, fetch, close, woken } = setup(backends);
+    const resource = { _tag: "media-file", threadId: threadUuid, path: "clip.mp4" };
+    vm.serve(() => new Response("movie", { headers: { "content-type": "video/mp4" } }));
+    const first = value(await call("assets.createUrl", { resource }));
+    backends.vm1 = undefined;
+    const url = String(first.relativeUrl);
+    try {
+      setSystemTime(new Date(Number(first.expiresAt) + 1));
+      expect((await fetch(url)).status).toBe(404);
+      expect((await fetch(url.replace(String(first.expiresAt), String(Date.now() + 1000)))).status).toBe(404);
+      expect((await fetch(url.replace(/\.\d+\.[a-f0-9]+\//, "/"))).status).toBe(404);
+      const fresh = value(await call("assets.createUrl", { resource }));
+      expect(await (await fetch(String(fresh.relativeUrl))).text()).toBe("movie");
+      expect(woken).toEqual([]);
+    } finally {
+      setSystemTime();
+      close();
+    }
+  });
+
+  test("images saved without size metadata still serve all bytes after an upgrade", async () => {
+    const vm = fakeVm();
+    const { call, fetch, store, close } = setup({ vm1: vm.backend });
+    vm.serve(() => new Response("jpeg", { headers: { "content-type": "image/jpeg" } }));
+    const resource = { _tag: "media-file", threadId: threadUuid, path: "photo.jpg" };
+    const saved = value(await call("assets.createUrl", { resource }));
+    store.db.run("UPDATE kept_images SET size_bytes = NULL");
+    expect(await (await fetch(String(saved.relativeUrl))).text()).toBe("jpeg");
     close();
   });
 
@@ -688,7 +794,7 @@ describe("attachments through VM Bridge", () => {
     await hub.fleet.onConnect("vm1", vm.backend);
     vm.report({ kind: "snapshot", snapshot: { projects: [], threads: [thread] } });
     await hub.saveBeforeSleep("vm1");
-    expect(hub.assets.hasReply(threadUuid)).toBe(true);
+    expect(hub.hasSavedReply(threadUuid)).toBe(true);
     backends.vm1 = undefined;
     store.updateVm("vm1", { state: "sleeping" });
     hub.fleet.ensure = async (id) => {
@@ -705,7 +811,7 @@ describe("attachments through VM Bridge", () => {
     expect(value(await call("projects.readFile", input, viewer)).relativePath).toBe("notes.txt");
     // All copies expire while the thread stays open. Its links still have to work.
     hub.assets.sweep(Date.now() + 25 * 60 * 60_000);
-    expect(hub.assets.hasReply(threadUuid)).toBe(false);
+    expect(hub.hasSavedReply(threadUuid)).toBe(false);
     expect(value(await call("projects.readFile", input)).relativePath).toBe("notes.txt");
     expect(woken).toEqual(["vm1", "vm1"]);
     expect(value(await call("projects.readFile", { ...input, relativePath: "data.csv" })).relativePath).toBe("data.csv");

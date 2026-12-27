@@ -7159,7 +7159,7 @@ describe("stopping VM Bridge", () => {
       if (!stalled) transfer.resolve(new Response("movie", { headers: { "content-type": "video/mp4" } }));
       await stopping;
       expect(events).toEqual(["create", "wake", "sleep"]);
-      expect(hub.assets.hasReply("t1")).toBe(!stalled);
+      expect(hub.hasSavedReply("t1")).toBe(!stalled);
       expect(fleet.leased(vm.id)).toBe(false);
     });
   }
