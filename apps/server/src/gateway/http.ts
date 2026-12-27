@@ -36,6 +36,7 @@ import {
 import type { Rpc, RpcClient } from "./rpc.ts";
 import { frameText } from "./rpc.ts";
 import { historyPage, latestOrdinal } from "./saved.ts";
+import { drawsImage } from "./smaller-images.ts";
 import type { Projection, Wire } from "./types.ts";
 import { hookPrefix } from "./webhooks.ts";
 
@@ -249,7 +250,7 @@ export class T3Gateway {
     // T3's desktop app strips `Origin` from its requests but its renderer still checks the answer, so a request with no
     // `Origin` gets the wildcard, as T3's own server sends. Nothing here is sent with cookies, so `*` is enough.
     response.headers.set("access-control-allow-origin", origin ?? "*");
-    response.headers.set("vary", "Origin");
+    response.headers.append("vary", "Origin");
     // Assets keep the caching T3 gives them: their URLs are signed anew for each new copy.
     if (!response.headers.has("cache-control")) response.headers.set("cache-control", "no-store");
     // T3 desktop probes a random loopback port. A negative answer is expected on a remote
@@ -638,19 +639,23 @@ export class T3Gateway {
       if (!file) return notFound();
       return new Response(request.method === "HEAD" ? null : file, { headers: keptIconHeaders(file.type) });
     }
-    if (owner === keptOwner) return this.hub.images.response(token, request.method === "HEAD") ?? notFound();
+    if (owner === keptOwner) {
+      const kept = this.hub.images.file(token);
+      return kept ? this.image(request, token, kept.body, kept.headers) : notFound();
+    }
     if (owner === heldOwner) {
       const file = this.hub.attachments.file(token);
       if (!file) return notFound();
       const image = /^image\/(?:png|jpeg|gif|webp)$/i.test(file.upload.mimeType);
-      return new Response(request.method === "HEAD" ? null : file.body, {
-        headers: {
-          "content-type": image ? file.upload.mimeType : "application/octet-stream",
-          ...(image ? {} : { "content-disposition": "attachment" }),
-          "content-security-policy": "default-src 'none'; sandbox",
-          "x-content-type-options": "nosniff",
-        },
+      const headers = new Headers({
+        "content-type": image ? file.upload.mimeType : "application/octet-stream",
+        ...(image ? {} : { "content-disposition": "attachment" }),
+        "content-security-policy": "default-src 'none'; sandbox",
+        "x-content-type-options": "nosniff",
+        // An upload's ID never names other bytes.
+        "cache-control": "private, max-age=31536000, immutable",
       });
+      return this.image(request, token, file.body, headers);
     }
     // The link is unauthenticated and the VM is asked with VM Bridge's own token, so it must name a file under
     // /api/assets/ and nothing else: a token or name of `..` (or `%2e%2e`) would otherwise reach any T3 route.
@@ -665,6 +670,23 @@ export class T3Gateway {
     }
     const upstream = await backend.http(upstreamPath, { method: request.method, headers, signal: AbortSignal.timeout(10 * 60_000) });
     return relayedAsset(upstream);
+  }
+
+  /**
+   * An image VM Bridge has, as its smaller copy when an app draws it. Over Cloudflare the bytes take longer than making
+   * that copy, so it is waited for. On a direct link the image itself is quick, so a copy not ready soon is skipped.
+   */
+  private async image(request: Request, id: string, body: Blob, headers: Headers) {
+    headers.set("vary", "Accept");
+    if (request.method === "HEAD") return new Response(null, { headers });
+    if (!drawsImage(request.headers)) return new Response(body, { headers });
+    const patience = request.headers.has("cf-ray") ? 2_000 : 100;
+    const smaller = await Promise.race([
+      this.hub.smallerImages.of(id, () => body),
+      new Promise<undefined>((resolve) => setTimeout(resolve, patience)),
+    ]);
+    if (smaller) headers.set("content-type", smaller.type);
+    return new Response(smaller ?? body, { headers });
   }
 
   /**
