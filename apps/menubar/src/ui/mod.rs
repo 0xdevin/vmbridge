@@ -315,9 +315,10 @@ fn menu_card(state: &State, menu: Menu) -> El {
         // Up and Down move through it, and the focus goes back to its button.
         .focus_group()
         .modal(true, |state: &mut State| state.menu = None);
-    match menu {
+    let mut items = col().key("menu-items").shrink().min_h(0.0).scroll(ScrollSpec::default());
+    // A menu longer than the room beside its button scrolls.
+    let card = match menu {
         Menu::Servers => {
-            let mut card = moves::menu(card, 0.12).anchored("servers", Side::Bottom, Align::Start, 4.0);
             for (index, server) in state.servers.iter().enumerate() {
                 let color = if server.status == Status::Online { kit::success() } else { kit::faint() };
                 let waiting = server.highlights(now_ms()).len();
@@ -326,16 +327,15 @@ fn menu_card(state: &State, menu: Menu) -> El {
                 if index == state.current && !state.adding {
                     entry = entry.child(glyph(&icons::TICK, 14.0, kit::foreground()));
                 }
-                card = card.child(entry.on_press(move |state: &mut State| state.show_server(index)));
+                items = items.child(entry.on_press(move |state: &mut State| state.show_server(index)));
             }
-            card.child(el().h(1.0).my(4.0).fill(kit::line())).child(
+            items = items.child(el().h(1.0).my(4.0).fill(kit::line())).child(
                 item("server-add".into(), Some(glyph(&icons::ADD, 14.0, kit::muted_text())), "Add a deployment", None, true)
                     .on_press(|state: &mut State| state.start_adding()),
-            )
+            );
+            moves::menu(card, 0.12).anchored_fit("servers", Side::Bottom, Align::Start, 4.0).anchored_in("panel")
         }
         Menu::NewVm | Menu::DefaultProvider => {
-            let (anchor, align) = if menu == Menu::NewVm { ("new-vm", Align::End) } else { ("default-provider", Align::End) };
-            let mut card = moves::menu(card, 0.88).anchored(anchor, Side::Bottom, align, 4.0);
             for provider in state.overview().into_iter().flat_map(|overview| &overview.providers) {
                 let ready = menu == Menu::DefaultProvider || provider.setup.state != "building";
                 let mut entry = item(
@@ -355,11 +355,13 @@ fn menu_card(state: &State, menu: Menu) -> El {
                         state.call(if menu == Menu::NewVm { vms::create(Some(&id)) } else { settings::make_default(&id) });
                     });
                 }
-                card = card.child(entry);
+                items = items.child(entry);
             }
-            card
+            let anchor = if menu == Menu::NewVm { "new-vm" } else { "default-provider" };
+            moves::menu(card, 0.88).anchored_fit(anchor, Side::Bottom, Align::End, 4.0).anchored_in("panel")
         }
-    }
+    };
+    card.child(items.scroll_bar_styled(kit::scroll_bar()))
 }
 
 fn confirm_card(title: &str, words: &str, action: &str) -> El {
@@ -650,6 +652,37 @@ mod tests {
         press(&mut panel, Key::Escape);
         assert!(panel.state.menu.is_none());
         assert_eq!(focus(&panel).as_deref(), Some("default-provider"));
+    }
+
+    #[test]
+    fn a_long_menu_over_a_short_page_scrolls_inside_the_panel() {
+        let mut panel = sample(Tab::Vms);
+        panel.update(|state, _| {
+            state.servers[0].notices.clear();
+            let overview = state.servers[0].overview.as_mut().unwrap();
+            overview.vms.clear();
+            let provider = overview.providers[0].clone();
+            overview.providers = vec![provider; 14];
+            for (index, provider) in overview.providers.iter_mut().enumerate() {
+                provider.id = format!("p{index}");
+            }
+        });
+        settle(&mut panel);
+        panel.update(|_, tx| tx.focus("new-vm", true));
+        settle(&mut panel);
+        press(&mut panel, Key::Enter);
+        assert_eq!(focus(&panel).as_deref(), Some("provider-p0"));
+        let bottom = |panel: &Runtime<State>, key: &str| {
+            let [_, top, _, height] = panel.elements().into_iter().find(|part| part.key.as_deref() == Some(key)).unwrap().rect;
+            top + height
+        };
+        assert!(bottom(&panel, "menu") < bottom(&panel, "panel"));
+        assert!(bottom(&panel, "provider-p13") > bottom(&panel, "menu"));
+        for _ in 0..13 {
+            press(&mut panel, Key::Down);
+        }
+        assert_eq!(focus(&panel).as_deref(), Some("provider-p13"));
+        assert!(bottom(&panel, "provider-p13") <= bottom(&panel, "menu"));
     }
 
     #[test]
