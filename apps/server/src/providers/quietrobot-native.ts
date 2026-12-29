@@ -56,6 +56,10 @@ const inlineStdinBytes = 900_000;
 const timeoutMarginMs = 60_000;
 /** Quiet Robot's longest command. */
 const maxCommandMs = 24 * 60 * 60_000;
+/** Its longest command that answers with its output. */
+const maxStreamedMs = 60 * 60_000;
+/** One look at a VM answers what is asked about it at the same moment, as a wake does twice. */
+const sameMomentMs = 250;
 const requestMs = 60_000;
 /** How long one try to stop or withdraw a command may take. */
 const stopRequestMs = 15_000;
@@ -77,10 +81,13 @@ interface Sandbox {
   memoryKept: boolean | null;
   metadata: Record<string, string> | null;
   createdAt: string;
+  /** When it pauses. Null: never by itself. */
+  expiresAt?: string | null;
 }
 
 interface Execution {
   id: string;
+  cmd?: string;
   status: "pending_approval" | "running" | "completed" | "denied" | "failed";
   exitCode: number | null;
   stdout: string | null;
@@ -223,6 +230,20 @@ async function* events(body: ReadableStream<Uint8Array>, alive: () => void): Asy
   }
 }
 
+type Events = AsyncGenerator<{ event: string; data: string }>;
+
+/** The rest of a stream that is open already, until `signal`. */
+async function* until(stream: Events, signal: AbortSignal, alive: () => void): Events {
+  const over = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  over.catch(() => {});
+  for (;;) {
+    const next = await Promise.race([stream.next(), over]);
+    if (next.done) return;
+    alive();
+    yield next.value;
+  }
+}
+
 export function quietRobotNative(apiKey: () => string, { region, fetch: send = (url, init) => fetch(url, init), settleMs = 5_000 }: Settings = {}) {
   // Each port's address and token stay the same until the user changes them, so they are asked for once per wake.
   const previews = new Map<string, Promise<Preview>>();
@@ -230,6 +251,7 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
   const changing = new Map<string, Promise<unknown>>();
   let previewKey: string | undefined;
   const forget = (id: string) => {
+    seen.delete(id);
     for (const name of previews.keys()) if (name.startsWith(`${id}:`)) previews.delete(name);
   };
 
@@ -244,9 +266,11 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     timeoutMs?: number;
     signal?: AbortSignal;
     accept?: string;
+    /** `timeoutMs` is for the start of the answer only, and its body may take as long as it does. */
+    streamed?: boolean;
   }
 
-  async function request(method: string, path: string, { json, bytes, query, once, repeatable = method !== "POST" || once !== undefined, timeoutMs = requestMs, signal, accept }: Options = {}): Promise<Response> {
+  async function request(method: string, path: string, { json, bytes, query, once, repeatable = method !== "POST" || once !== undefined, timeoutMs = requestMs, signal, accept, streamed }: Options = {}): Promise<Response> {
     const url = `${api}${path}${query ? `?${new URLSearchParams(query)}` : ""}`;
     const headers: Record<string, string> = { authorization: `Bearer ${apiKey()}` };
     if (accept) headers.accept = accept;
@@ -257,13 +281,15 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     for (let attempt = 1; ; attempt++) {
       let waitMs = 500 * attempt;
       try {
-        const limit = AbortSignal.timeout(timeoutMs);
+        const answered = new AbortController();
+        const timer = streamed ? setTimeout(() => answered.abort(new DOMException("No answer.", "TimeoutError")), timeoutMs) : undefined;
+        const limit = streamed ? answered.signal : AbortSignal.timeout(timeoutMs);
         const response = await send(url, {
           method,
           headers,
           body: bytes ? (bytes as Uint8Array<ArrayBuffer>) : json === undefined ? undefined : JSON.stringify(json),
           signal: signal ? AbortSignal.any([signal, limit]) : limit,
-        });
+        }).finally(() => clearTimeout(timer));
         if (response.ok) return response;
         const { error } = ((await response.json().catch(() => null)) ?? {}) as { error?: { code?: string; message?: string; executionId?: string } };
         const after = Number(response.headers.get("retry-after") ?? Number.NaN);
@@ -282,13 +308,22 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
 
   const ask = async <T>(method: string, path: string, options?: Options) => (await (await request(method, path, options)).json()) as T;
   const at = (id: string, rest = "") => `/sandboxes/${encodeURIComponent(id)}${rest}`;
-  const read = (id: string) => ask<Sandbox>("GET", at(id));
+  const seen = new Map<string, { sandbox: Sandbox; at: number }>();
+  const saw = (sandbox: Sandbox) => {
+    seen.set(sandbox.id, { sandbox, at: Date.now() });
+    return sandbox;
+  };
+  const read = async (id: string) => saw(await ask<Sandbox>("GET", at(id)));
+  const justSeen = (id: string) => {
+    const last = seen.get(id);
+    return last && Date.now() - last.at < sameMomentMs ? last.sandbox : undefined;
+  };
 
   /**
    * Reads a command's output until it ends, from where it was after a stream that broke off. `finished` stops it, as
    * something the command started in a session of its own can keep the output open after a kill.
    */
-  async function follow(execution: string, onChunk: ExecInput["onChunk"], finished: AbortSignal) {
+  async function follow(execution: string, onChunk: ExecInput["onChunk"], finished: AbortSignal, first?: Events) {
     const offset = { stdout: 0, stderr: 0 };
     let missed = 0;
     let broken = 0;
@@ -302,13 +337,15 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       const before = offset.stdout + offset.stderr;
       try {
         alive();
-        const { body } = await request("GET", `/executions/${execution}/output`, {
+        const opened = first;
+        first = undefined;
+        const { body } = opened ? { body: null } : await request("GET", `/executions/${execution}/output`, {
           query: { stream: "1", out: String(offset.stdout), err: String(offset.stderr) },
           accept: "text/event-stream",
           timeoutMs: maxCommandMs,
           signal: AbortSignal.any([finished, idle.signal]),
         });
-        for await (const { event, data } of events(body!, alive)) {
+        for await (const { event, data } of opened ? until(opened, AbortSignal.any([finished, idle.signal]), alive) : events(body!, alive)) {
           const value = JSON.parse(data) as { data: string; offset: number; bytes: number; exitCode: number | null; timedOut: boolean; status: Execution["status"] };
           if (event === "stdout" || event === "stderr") {
             offset[event] = value.offset;
@@ -373,6 +410,10 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
         .then(() => true, () => false);
       throw withdrawn && ended ? cause : mayStillRun(id, cause);
     }
+    return notHeld(id, execution, mark);
+  }
+
+  async function notHeld(id: string, execution: Execution, mark: string): Promise<Execution> {
     if (execution.status !== "pending_approval") return execution;
     // An error, as nobody may decide for hours. Only a person can deny it.
     const withdrawn = await withdraw(id, mark);
@@ -383,6 +424,32 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       "auth",
       id,
     );
+  }
+
+  /**
+   * Starts a command and reads its output from the same answer, until `finished`. Undefined: it did not start, and is to
+   * be started the other way, which can be sent again after a lost answer. `lost`: it was found again after one, and may
+   * have been withdrawn just before it began.
+   */
+  async function open(id: string, command: string, { background: _, ...body }: Record<string, unknown>, finished: AbortSignal): Promise<{ execution: Execution; output?: Events; lost?: true } | undefined> {
+    const { cmd, mark } = withdrawable(command);
+    try {
+      const response = await request("POST", at(id, "/exec"), { json: { ...body, cmd, stream: true }, accept: "text/event-stream", streamed: true, signal: finished });
+      if (!response.headers.get("content-type")?.startsWith("text/event-stream")) return { execution: await notHeld(id, (await response.json()) as Execution, mark) };
+      const output = events(response.body!, () => {});
+      const first = await until(output, AbortSignal.timeout(requestMs), () => {}).next();
+      if (first.done || first.value.event !== "start") throw new TypeError("The answer ended early.");
+      return { execution: JSON.parse(first.value.data) as Execution, output };
+    } catch (cause) {
+      if (cause instanceof SandboxError || refusedOutright(cause)) throw cause;
+      // Its answer was lost. Where it did start, its output can still be read.
+      const withdrawn = await withdraw(id, mark);
+      const executions = await ask<{ executions: Execution[] }>("GET", at(id, "/executions"), { timeoutMs: stopRequestMs }).then(({ executions }) => executions, () => undefined);
+      const execution = executions?.find((one) => one.cmd?.includes(mark));
+      if (execution) return { execution: await notHeld(id, execution, mark), lost: true };
+      if (withdrawn && executions) return undefined;
+      throw mayStillRun(id, cause);
+    }
   }
 
   async function execute(id: string, input: ExecInput): Promise<ExecResult> {
@@ -423,13 +490,16 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       sudo: "keep",
       timeoutMs: input.timeoutMs > 0 ? Math.min(maxCommandMs, Math.max(1000, input.timeoutMs + timeoutMarginMs)) : maxCommandMs,
     };
-    const execution = await start(id, command, body, { once: crypto.randomUUID() }).catch(async (cause: unknown) => {
+    // One that may take no longer than an hour answers with its output, which saves a trip to Quiet Robot and back.
+    const finished = new AbortController();
+    const begin = async () =>
+      (body.timeoutMs <= maxStreamedMs ? await open(id, command, body, finished.signal) : undefined) ?? { execution: await start(id, command, body, { once: crypto.randomUUID() }) };
+    const { execution, output: opened, lost }: NonNullable<Awaited<ReturnType<typeof open>>> = await begin().catch(async (cause: unknown) => {
       await unstage();
       throw cause;
     });
 
-    const finished = new AbortController();
-    const output = follow(execution.id, input.onChunk, finished.signal);
+    const output = follow(execution.id, input.onChunk, finished.signal, opened);
     let interrupt!: () => void;
     const interrupted = new Promise<undefined>((resolve) => { interrupt = () => resolve(undefined); });
     const timer = deadline === undefined ? undefined : setTimeout(interrupt, Math.max(0, deadline - Date.now()));
@@ -453,6 +523,8 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       if (ended.missed > 0) {
         throw fail(`The command printed faster than its output could be read, and ${ended.missed} bytes of it are lost. Write the output to a file instead.`, "provider", id);
       }
+      // The exit code of a withdrawn command. Its answer was lost, so it is not taken for the command's own.
+      if (lost && ended.exitCode === 125) throw fail("Quiet Robot's answer was lost, and the command was withdrawn before it began.", "unavailable", id);
       return { exitCode: ended.exitCode, timedOut: false };
     } finally {
       finished.abort();
@@ -512,7 +584,7 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       }
     });
 
-  const extend = (id: string) => call(id, () => ask<Sandbox>("POST", at(id, "/timeout"), { json: { timeoutSec: sessionSeconds } }));
+  const extend = (id: string) => call(id, async () => saw(await ask<Sandbox>("POST", at(id, "/timeout"), { json: { timeoutSec: sessionSeconds } })));
 
   const list = (labels: Record<string, string>) =>
     call(undefined, async () => {
@@ -620,9 +692,11 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
           const wanted = network.allow ?? [];
           if (!hosts || hosts.some((host) => !wanted.includes(host))) throw fail("Quiet Robot did not confirm the VM's limited internet access.", "provider", sandbox.id);
         }
-        await call(sandbox.id, () => mountWorkspace(sandbox.id));
         // The free plan keeps an hour and refuses more. A VM works without it, so no answer here fails the create.
-        await request("PUT", at(sandbox.id, "/keep-machine"), { json: { keepMachineSec: keepAsleepSeconds } }).catch(() => {});
+        const keeping = request("PUT", at(sandbox.id, "/keep-machine"), { json: { keepMachineSec: keepAsleepSeconds } }).catch(() => {});
+        await call(sandbox.id, () => mountWorkspace(sandbox.id));
+        await keeping;
+        saw(sandbox);
         return sandboxInfo(sandbox);
       } catch (error) {
         await request("DELETE", at(sandbox.id)).catch(() => {});
@@ -636,7 +710,7 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
 
     connect: (id) =>
       call(id, async () => {
-        const sandbox = await read(id);
+        const sandbox = justSeen(id) ?? (await read(id));
         if (sandbox.status === "stopped") throw fail("The Quiet Robot VM was deleted.", "not_found", id);
         // Woken outside VM Bridge after a long sleep, such as by a command from the dashboard.
         if (sandbox.status === "running" && sandbox.memoryKept === false) await mountWorkspace(id);
@@ -724,7 +798,7 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       const started = (cause: unknown) => answered || !refusedOutright(cause);
       await call(id, () =>
         waking(id, started, async () => {
-          const { memoryKept } = await ask<Sandbox>("POST", at(id, "/resume"), { timeoutMs: slowRequestMs });
+          const { memoryKept } = await ask<Sandbox>("POST", at(id, "/resume"), { timeoutMs: slowRequestMs }).then(saw);
           answered = true;
           if (!memoryKept) await mountWorkspace(id);
         }),
@@ -738,6 +812,9 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     /** The end of a wake: a woken VM only has the time it had left when it was paused. */
     async awake(id: string) {
       const mine = resumed.delete(id);
+      // A VM that was just made, or woken with its full time, needs no more.
+      const until = Date.parse(seen.get(id)?.sandbox.expiresAt ?? "");
+      if (until > Date.now() + sessionSeconds * 950) return;
       await waking(id, () => mine, () => extend(id));
     },
 
