@@ -571,6 +571,14 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     if (exitCode !== 0) throw fail(`/workspace could not be made on the Quiet Robot VM: ${output.trim().slice(-300)}`, "provider", id);
   }
 
+  /** What a new VM needs. It changes nothing on one that has it. */
+  async function prepare(id: string) {
+    // The free plan keeps an hour and refuses more. A VM works without it, so no answer here fails the create.
+    const keeping = request("PUT", at(id, "/keep-machine"), { json: { keepMachineSec: keepAsleepSeconds } }).catch(() => {});
+    await mountWorkspace(id);
+    await keeping;
+  }
+
   /** Runs a file request, and again on the real path when a link into /workspace leads the file API nowhere. */
   const reading = <T>(id: string, path: string, action: (path: string) => Promise<T>) =>
     call(id, async () => {
@@ -640,8 +648,10 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     try {
       return await step();
     } catch (cause) {
-      if (started(cause)) await pause(id).catch(() => {});
-      throw cause;
+      const awake = started(cause) && !(await pause(id).then(() => true, (left: unknown) => left instanceof Refusal && left.status === 404));
+      if (!awake) throw cause;
+      const { message, code, retryable } = mapError(cause, id);
+      throw fail(`${message} The VM could not be put back to sleep and may still be running, until Quiet Robot pauses it within the hour.`, code, id, retryable);
     }
   }
 
@@ -692,10 +702,7 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
           const wanted = network.allow ?? [];
           if (!hosts || hosts.some((host) => !wanted.includes(host))) throw fail("Quiet Robot did not confirm the VM's limited internet access.", "provider", sandbox.id);
         }
-        // The free plan keeps an hour and refuses more. A VM works without it, so no answer here fails the create.
-        const keeping = request("PUT", at(sandbox.id, "/keep-machine"), { json: { keepMachineSec: keepAsleepSeconds } }).catch(() => {});
-        await call(sandbox.id, () => mountWorkspace(sandbox.id));
-        await keeping;
+        await call(sandbox.id, () => prepare(sandbox.id));
         saw(sandbox);
         return sandboxInfo(sandbox);
       } catch (error) {
@@ -705,7 +712,10 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     },
 
     async find(key) {
-      return (await list({ [keyLabel]: key })).find((sandbox) => sandbox.key === key);
+      const found = (await list({ [keyLabel]: key })).find((sandbox) => sandbox.key === key);
+      // The SDK also looks here for a VM whose create lost its answer, which has no /workspace yet.
+      if (found?.state === "running") await call(found.id, () => prepare(found.id));
+      return found;
     },
 
     connect: (id) =>

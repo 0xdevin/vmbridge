@@ -165,6 +165,14 @@ describe("Quiet Robot VMs", () => {
     }
   });
 
+  test("a VM whose create lost its answer is prepared when it is found again, and one that sleeps is not woken for it", async () => {
+    for (const status of ["running", "paused"]) {
+      const { calls, provider } = fakeQuietRobot((call) => commands(call) ?? { json: { sandboxes: [sandbox(status, { metadata: { "sandbox-sdk-key": "vm1" } })] } });
+      await provider.find("vm1");
+      expect(calls.some((call) => call.path.endsWith("/exec") && call.body.includes("mount --bind"))).toBe(status === "running");
+    }
+  });
+
   test("a VM that a failed wake started goes back to sleep, and one that was already running stays up", async () => {
     const paused = (calls: Call[]) => calls.filter((call) => call.path.endsWith("/pause")).length;
     const failing = (broken: string, answer: Answer, { status = "paused", memoryKept = true } = {}) =>
@@ -178,6 +186,13 @@ describe("Quiet Robot VMs", () => {
       await expect(wake(fake)).rejects.toBeInstanceOf(Error);
       expect(paused(fake.calls)).toBe(1);
     }
+    // The pause fails too, and the error says so.
+    let status = "paused";
+    const stuck = fakeQuietRobot((call) => {
+      if (call.path.endsWith("/resume")) status = "running";
+      return /pause$|timeout$/.test(call.path) ? error : { json: sandbox(status, { memoryKept: true }) };
+    });
+    await expect(wake(stuck)).rejects.toThrow(/could not be put back to sleep/);
     // Refused, so it never started.
     const refusedWake = failing("/resume", refused(503, "capacity"));
     await expect(wake(refusedWake)).rejects.toBeInstanceOf(Error);
