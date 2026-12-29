@@ -57,7 +57,7 @@ export const wakeSeconds: Record<"direct" | "computesdk", Record<string, number>
     freestyle: 8,
     instabox: 11,
     microsandbox: 35,
-    quietrobot: 3,
+    quietrobot: 4.5,
     railway: 56,
     superserve: 16,
     vast: 56,

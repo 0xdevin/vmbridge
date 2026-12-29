@@ -288,6 +288,8 @@ OpenCode, with a free model, ran through VM Bridge in a separate run. It wrote a
 | VM `vcs.refreshStatus` after the wake | 163 | 216 |
 | Asleep: `vcs.refreshStatus` from VM Bridge's copy | 0.1 | 0.7 |
 
+A second set of runs, on 2026-12-28 from another place and with the default region, had a VM ready in 27 to 31 s (4 VMs), asleep in 10 to 18 s (8 sleeps) and awake in 4.0 to 5.0 s (8 wakes), with `filesystem.browse` at 225 ms (p50). Accounts lists a wake at 4.5 s.
+
 ### Cubicle live results (2026-12-22, medium size: 4 vCPU, 8 GB)
 
 `scripts/live.ts cubicle` without `--agent` (the test VM Bridge had no agent sign-ins), two runs. The first asked for a VM while VM Bridge was still building the base snapshot, which VM Bridge refuses until the base is ready. It also showed that Cubicle refuses to delete the build Box while the new snapshot is still being stored, which left that Box running; the delete is now tried again until Cubicle allows it. The second passed every step: a VM from the base snapshot, clone, sleep, a read while asleep, wake with T3 still running, the checkout still there, delete. Removing the provider then deleted the base snapshot, and the organization was back to no VM Bridge Boxes or snapshots. Not seen in these runs: the 60 minute idle pause, and an agent turn.

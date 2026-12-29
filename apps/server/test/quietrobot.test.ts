@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExecInput, OutputChunk } from "@opencoredev/sandbox-sdk/provider";
 import { providers } from "../src/providers/index.ts";
 import { quietRobotNative } from "../src/providers/quietrobot-native.ts";
@@ -26,6 +29,13 @@ function fakeQuietRobot(route: (call: Call) => Answer, { key = () => "qr_live_se
     calls.push(call);
     const answer = route(call);
     if (answer.lost) throw new TypeError("connection reset");
+    if (answer.open && init.method === "PUT") {
+      return new Promise<Response>((_, reject) => {
+        const stop = () => reject(init.signal!.reason);
+        if (init.signal!.aborted) stop();
+        else init.signal!.addEventListener("abort", stop);
+      });
+    }
     if (answer.open) {
       return new Response(new ReadableStream<Uint8Array>({ start: (controller) => init.signal?.addEventListener("abort", () => controller.error(init.signal!.reason)) }));
     }
@@ -249,6 +259,71 @@ describe("Quiet Robot commands", () => {
     }
   });
 
+  test("a start whose answer never comes is withdrawn before the error, and killed where it did begin", async () => {
+    const lost = (rest: (call: Call) => Answer) => fakeQuietRobot((call) => (call.path.endsWith("/exec") ? { lost: true } : rest(call)));
+    let cmd = "";
+    const { calls, provider } = lost((call) => {
+      if (!call.path.endsWith("/executions")) return {};
+      cmd = (JSON.parse(calls[0]!.body) as { cmd: string }).cmd;
+      return { json: { executions: [{ ...execution("running"), cmd }, { ...execution("running"), id: "exe_other", cmd: "sleep 9" }] } };
+    });
+    const error = await run(provider).then(() => null, (cause: unknown) => cause as Error);
+    expect(error).toMatchObject({ code: "unavailable" });
+    expect(error!.message).not.toContain("may still run");
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+      ...Array<string>(3).fill("POST /sandboxes/sbx_1/exec"),
+      "PUT /sandboxes/sbx_1/files",
+      "GET /sandboxes/sbx_1/executions",
+      "POST /executions/exe_1/kill",
+    ]);
+    const mark = calls[3]!.query.get("path")!;
+    expect(cmd).toContain(mark);
+
+    // The guard itself, in a real shell: it runs without its mark, and not with it.
+    const file = join(mkdtempSync(join(tmpdir(), "vmbridge-mark-")), "mark");
+    const inShell = () => Bun.spawnSync(["bash", "-c", cmd.replaceAll(mark, file)]);
+    expect(inShell().stdout.toString()).toBe("hi\n");
+    writeFileSync(file, "");
+    expect(inShell()).toMatchObject({ exitCode: 125 });
+    expect(inShell().stdout.toString()).toBe("");
+
+    for (const broken of ["/files", "/executions"]) {
+      const unsure = lost((call) => (call.path.endsWith(broken) ? refused(500, "internal") : { json: { executions: [] } }));
+      await expect(run(unsure.provider)).rejects.toThrow("may still run");
+    }
+    // Refused, so there is nothing to withdraw.
+    const never = fakeQuietRobot(() => refused(403, "plan_limit"));
+    await expect(run(never.provider)).rejects.toThrow("own words");
+    expect(never.calls).toHaveLength(1);
+  }, 30_000);
+
+  test("a command whose output can not be read is killed before the error", async () => {
+    const unreadable = (kill: Answer) =>
+      fakeQuietRobot((call) => (call.path.endsWith("/output") ? refused(404, "not_found") : call.path.endsWith("/kill") ? kill : { json: execution("running") }));
+    for (const kill of [{}, refused(409, "not_running")]) {
+      const { calls, provider } = unreadable(kill);
+      const error = await run(provider).then(() => null, (cause: unknown) => cause as Error);
+      expect(error!.message).toBe("Quiet Robot: Quiet Robot's own words.");
+      expect(calls.at(-1)).toMatchObject({ method: "POST", path: "/executions/exe_1/kill", body: '{"signal":"KILL"}' });
+    }
+    await expect(run(unreadable(refused(500, "internal")).provider)).rejects.toThrow("may still run");
+  });
+
+  test("a cancel or a timeout while a long stdin goes up starts nothing and leaves no file", async () => {
+    for (const how of ["cancel", "timeout", "cancel as it ends"]) {
+      const cancel = new AbortController();
+      const { calls, provider } = fakeQuietRobot((call) => {
+        if (call.method !== "PUT") return commands(call) ?? {};
+        if (how.startsWith("cancel")) queueMicrotask(() => cancel.abort());
+        return how === "cancel as it ends" ? {} : { open: true };
+      });
+      const { result } = await run(provider, { stdin: "x".repeat(1_000_000), signal: cancel.signal, timeoutMs: how === "timeout" ? 30 : 60_000 });
+      expect(result).toEqual({ exitCode: null, timedOut: true });
+      expect(calls.map((call) => call.method)).toEqual(["PUT", "DELETE"]);
+      expect(calls[1]!.query.get("path")).toBe(calls[0]!.query.get("path"));
+    }
+  });
+
   test("a long stdin goes up as a file", async () => {
     const { calls, provider } = fakeQuietRobot((call) => commands(call) ?? {});
     await run(provider, { stdin: "x".repeat(1_000_000) });
@@ -256,6 +331,9 @@ describe("Quiet Robot commands", () => {
     const body = JSON.parse(calls[1]!.body) as { cmd: string; stdin?: string };
     expect(body.cmd).toContain(`\nexec < ${calls[0]!.query.get("path")}`);
     expect(body.stdin).toBeUndefined();
+    // Half as long, and as long as that once it is JSON.
+    await run(provider, { stdin: "\\".repeat(500_000) });
+    expect(calls.filter((call) => call.method === "PUT")).toHaveLength(2);
   });
 });
 
@@ -301,6 +379,12 @@ describe("Quiet Robot files and previews", () => {
     const before = calls.length;
     await provider.previewUrl("sbx_1", 3773);
     expect(calls).toHaveLength(before);
+
+    // One that is already public would let anyone reach T3.
+    expect((await provider.previewUrl("sbx_1", 8000)).headers).toEqual({ "X-QR-Preview-Token": "t8000" });
+    expect(ports.find((entry) => entry.port === 8000)!.access).toBe("private");
+    const stays = fakeQuietRobot(() => ({ json: { ports: [{ port: 3773, access: "public", url: "https://3773.example", token: null, expiresAt: null, expired: false }] } }));
+    await expect(stays.provider.previewUrl("sbx_1", 3773)).rejects.toThrow("as a private one");
   });
 });
 

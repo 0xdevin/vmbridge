@@ -18,7 +18,7 @@ const keyLabel = "sandbox-sdk-key";
 /** The SDK's folder, and the one in the home folder that is mounted there (see `mountWorkspace`). */
 const workspace = "/workspace";
 const kept = "/home/sandbox/.workspace";
-/** A file here for each command that was held for approval and given up (see `refuseHeld`). In the home folder, which a long sleep keeps. */
+/** A file here for each command that was held for approval and given up (see `start`). In the home folder, which a long sleep keeps. */
 const withdrawnDir = "/home/sandbox/.vmbridge-withdrawn";
 
 /**
@@ -50,13 +50,15 @@ const sessionSeconds = 60 * 60;
 const keepAsleepSeconds = 7 * 24 * 60 * 60;
 /** The largest part of a file one request may write. */
 const filePartBytes = 8 * 1024 * 1024;
-/** stdin up to this many bytes goes with the command, which takes 1 MB. More goes up as a file. */
+/** stdin up to this many bytes, as JSON, goes with the command, which takes 1 MB. More goes up as a file. */
 const inlineStdinBytes = 900_000;
 /** How much longer than VM Bridge's own timeout Quiet Robot's is, so it only ends a command when VM Bridge is gone. */
 const timeoutMarginMs = 60_000;
 /** Quiet Robot's longest command. */
 const maxCommandMs = 24 * 60 * 60_000;
 const requestMs = 60_000;
+/** How long one try to stop or withdraw a command may take. */
+const stopRequestMs = 15_000;
 /** Starting, pausing and waking a VM, and moving a file. */
 const slowRequestMs = 5 * 60_000;
 /** How long a request that Quiet Robot asks to send again is tried. */
@@ -122,6 +124,10 @@ const fail = (message: string, code: ErrorCode, sandboxId?: string, retryable = 
 
 /** Refusals that say nothing was done and to send the same request again shortly. */
 const passing = new Set(["rate_limited", "waking", "host_busy", "resume_unavailable", "idempotency_in_progress"]);
+
+/** Whether a refusal says for certain that nothing was done. A lost answer, or an error on the way, does not. */
+const refusedOutright = (cause: unknown) =>
+  cause instanceof Refusal && cause.code !== "idempotency_in_progress" && (cause.status < 500 || cause.code === "capacity" || passing.has(cause.code));
 
 function refusalCode({ status, code }: Refusal): ErrorCode {
   if (code === "file_error" || code === "agent_error") return status === 404 ? "file_not_found" : "provider";
@@ -233,19 +239,20 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     query?: Record<string, string>;
     /** Makes a POST safe to send again after a lost answer. */
     once?: string;
+    /** A POST that changes nothing more when it is sent again. */
+    repeatable?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
     accept?: string;
   }
 
-  async function request(method: string, path: string, { json, bytes, query, once, timeoutMs = requestMs, signal, accept }: Options = {}): Promise<Response> {
+  async function request(method: string, path: string, { json, bytes, query, once, repeatable = method !== "POST" || once !== undefined, timeoutMs = requestMs, signal, accept }: Options = {}): Promise<Response> {
     const url = `${api}${path}${query ? `?${new URLSearchParams(query)}` : ""}`;
     const headers: Record<string, string> = { authorization: `Bearer ${apiKey()}` };
     if (accept) headers.accept = accept;
     if (once) headers["idempotency-key"] = once;
     if (json !== undefined) headers["content-type"] = "application/json";
     if (bytes) headers["content-type"] = "application/octet-stream";
-    const repeatable = method !== "POST" || once !== undefined;
     const deadline = Date.now() + retryMs;
     for (let attempt = 1; ; attempt++) {
       let waitMs = 500 * attempt;
@@ -327,15 +334,50 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     return { cmd: `[ ! -e ${mark} ] || exit 125\n${command}`, mark };
   }
 
+  /** Leaves a command's mark in the VM. False: that failed, so the command would still run. */
+  const withdraw = (id: string, mark: string) =>
+    write(id, mark, new Uint8Array(), AbortSignal.timeout(stopRequestMs)).then(() => true, () => false);
+
+  /** Kills a command's whole process group. One that ended by itself a moment before is refused, and is over too. */
+  async function kill(execution: string) {
+    await request("POST", `/executions/${execution}/kill`, { json: { signal: "KILL" }, repeatable: true, timeoutMs: stopRequestMs }).catch((cause: unknown) => {
+      if (!(cause instanceof Refusal) || cause.status !== 409) throw cause;
+    });
+  }
+
+  /** The error of a command that was given up, and could not be stopped for certain. */
+  function mayStillRun(id: string, cause: unknown) {
+    const { message, code } = mapError(cause, id);
+    return fail(`${message} The command may still run on the VM. If it waits for approval, deny it at ${dashboard}/approvals.`, code, id);
+  }
+
   /**
-   * A command held for approval is an error, as nobody may decide for hours. But it still waits, only a person can deny
-   * it, and approved later it would run when VM Bridge has long given it up. So its mark is left in the VM first.
+   * Sends a command, and gives it up when it is not known to have started or is held for approval. Nobody would wait for
+   * it then, yet it could run later: its mark in the VM keeps one that has not begun from doing anything.
    */
-  async function refuseHeld(id: string, { status, approval }: Execution, mark: string) {
-    if (status !== "pending_approval") return;
-    const withdrawn = await write(id, mark, new Uint8Array()).then(() => true, () => false);
+  async function start(id: string, command: string, body: Record<string, unknown>, options: Options): Promise<Execution> {
+    const { cmd, mark } = withdrawable(command);
+    let execution: Execution;
+    try {
+      execution = await ask<Execution>("POST", at(id, "/exec"), { json: { ...body, cmd }, ...options }).catch((cause: unknown) => {
+        // The first try did start it, and only its answer was lost.
+        if (cause instanceof Refusal && cause.executionId) return ask<Execution>("GET", `/executions/${cause.executionId}`);
+        throw cause;
+      });
+    } catch (cause) {
+      if (refusedOutright(cause)) throw cause;
+      const withdrawn = await withdraw(id, mark);
+      // It may have begun before the mark was there.
+      const ended = await ask<{ executions: { id: string; cmd: string }[] }>("GET", at(id, "/executions"), { query: { status: "running" }, timeoutMs: stopRequestMs })
+        .then(({ executions }) => Promise.all(executions.filter((one) => one.cmd.includes(mark)).map((one) => kill(one.id))))
+        .then(() => true, () => false);
+      throw withdrawn && ended ? cause : mayStillRun(id, cause);
+    }
+    if (execution.status !== "pending_approval") return execution;
+    // An error, as nobody may decide for hours. Only a person can deny it.
+    const withdrawn = await withdraw(id, mark);
     throw fail(
-      `Quiet Robot holds VM Bridge's commands until a person approves them (${approval?.reason ?? "an approval rule"}). Let commands sent with an API key run, at ${dashboard}/policies, then try again. ${
+      `Quiet Robot holds VM Bridge's commands until a person approves them (${execution.approval?.reason ?? "an approval rule"}). Let commands sent with an API key run, at ${dashboard}/policies, then try again. ${
         withdrawn ? "Approving this one now does nothing." : `This one still waits and would run once approved, so deny it at ${dashboard}/approvals.`
       }`,
       "auth",
@@ -349,18 +391,29 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     const deadline = input.timeoutMs > 0 ? Date.now() + input.timeoutMs : undefined;
 
     let { stdin, command } = input;
-    if (stdin !== undefined && new TextEncoder().encode(stdin).length > inlineStdinBytes) {
-      const path = `/tmp/.vmbridge-stdin-${crypto.randomUUID()}`;
-      await write(id, path, new TextEncoder().encode(stdin));
+    let staged: string | undefined;
+    const unstage = async () => {
+      if (staged) await request("DELETE", at(id, "/files"), { query: { path: staged }, timeoutMs: stopRequestMs }).catch(() => {});
+    };
+    if (stdin !== undefined && new TextEncoder().encode(JSON.stringify(stdin)).length > inlineStdinBytes) {
+      staged = `/tmp/.vmbridge-stdin-${crypto.randomUUID()}`;
+      const limits = [input.signal, deadline === undefined ? undefined : AbortSignal.timeout(input.timeoutMs)].filter((signal) => signal !== undefined);
+      const over = AbortSignal.any(limits);
+      try {
+        await write(id, staged, new TextEncoder().encode(stdin), over);
+        over.throwIfAborted();
+      } catch (cause) {
+        await unstage();
+        if (over.aborted) return stopped;
+        throw cause;
+      }
       stdin = undefined;
-      command = `exec < ${path}; rm -f ${path}\n${command}`;
+      command = `exec < ${staged}; rm -f ${staged}\n${command}`;
     }
 
     // Started in the background, and read as a stream: a plain run keeps 64 KB of output and ends after 5 minutes. The
     // start is not cut short, as a command whose ID is not known could not be stopped.
-    const { cmd, mark } = withdrawable(command);
     const body = {
-      cmd,
       cwd: input.cwd,
       env: input.env,
       stdin,
@@ -370,12 +423,10 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       sudo: "keep",
       timeoutMs: input.timeoutMs > 0 ? Math.min(maxCommandMs, Math.max(1000, input.timeoutMs + timeoutMarginMs)) : maxCommandMs,
     };
-    const execution = await ask<Execution>("POST", at(id, "/exec"), { json: body, once: crypto.randomUUID() }).catch((cause: unknown) => {
-      // The first try did start it, and only its answer was lost.
-      if (cause instanceof Refusal && cause.executionId) return ask<Execution>("GET", `/executions/${cause.executionId}`);
+    const execution = await start(id, command, body, { once: crypto.randomUUID() }).catch(async (cause: unknown) => {
+      await unstage();
       throw cause;
     });
-    await refuseHeld(id, execution, mark);
 
     const finished = new AbortController();
     const output = follow(execution.id, input.onChunk, finished.signal);
@@ -385,12 +436,12 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     input.signal?.addEventListener("abort", interrupt, { once: true });
     if (input.signal?.aborted) interrupt();
     try {
-      const ended = await Promise.race([output, interrupted]);
+      const ended = await Promise.race([output, interrupted]).catch(async (cause: unknown) => {
+        // Its end will not be seen, so it does not go on alone.
+        throw await kill(execution.id).then(() => cause, () => mayStillRun(id, cause));
+      });
       if (!ended) {
-        // Kills the command's whole process group. One that ended by itself a moment before is refused, and is over too.
-        await ask("POST", `/executions/${execution.id}/kill`, { json: { signal: "KILL" } }).catch((cause: unknown) => {
-          if (!(cause instanceof Refusal) || cause.status !== 409) throw cause;
-        });
+        await kill(execution.id);
         await Promise.race([output.catch(() => {}), sleep(settleMs)]);
         return stopped;
       }
@@ -414,22 +465,20 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
   /** One of the driver's own commands on a path in the VM. They have no effect when they run twice. */
   const own = (id: string, command: string, path: string) =>
     call(id, async () => {
-      const { cmd, mark } = withdrawable(command);
-      const result = await ask<Execution>("POST", at(id, "/exec"), { json: { cmd, env: { LC_ALL: "C", VMBRIDGE_PATH: path }, timeoutMs: requestMs / 2 } });
-      await refuseHeld(id, result, mark);
+      const result = await start(id, command, { env: { LC_ALL: "C", VMBRIDGE_PATH: path }, timeoutMs: requestMs / 2 }, {});
       if (result.exitCode === 0) return result.stdout ?? "";
       const reason = result.stderr?.trim().slice(0, 300) ?? "";
       throw fail(`Quiet Robot command failed (${result.exitCode}): ${reason}`, /No such file or directory|Not a directory/.test(reason) ? "file_not_found" : "provider", id);
     });
 
-  async function write(id: string, path: string, data: Uint8Array) {
+  async function write(id: string, path: string, data: Uint8Array, signal?: AbortSignal) {
     if (data.byteLength <= filePartBytes) {
-      await request("PUT", at(id, "/files"), { query: { path }, bytes: data, timeoutMs: slowRequestMs });
+      await request("PUT", at(id, "/files"), { query: { path }, bytes: data, timeoutMs: slowRequestMs, signal });
       return;
     }
     // In order: each part ends the file where it ends.
     for (let offset = 0; offset < data.byteLength; offset += filePartBytes) {
-      await request("PUT", at(id, "/files"), { query: { path, offset: String(offset) }, bytes: data.subarray(offset, offset + filePartBytes), timeoutMs: slowRequestMs });
+      await request("PUT", at(id, "/files"), { query: { path, offset: String(offset) }, bytes: data.subarray(offset, offset + filePartBytes), timeoutMs: slowRequestMs, signal });
     }
   }
 
@@ -643,12 +692,13 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
       const before = changing.get(id);
       const pending = call(id, async () => {
         await before?.catch(() => {});
-        const open = (ports: Port[]) => ports.find((entry) => entry.port === port && !entry.expired);
+        // One that anyone may open is made private: these are the ports of T3, OpenCode and the relay.
+        const open = (ports: Port[]) => ports.find((entry) => entry.port === port && entry.access === "private" && !entry.expired);
         const { ports } = await ask<{ ports: Port[] }>("GET", at(id, "/ports"));
         const kept = ports.filter((entry) => entry.port !== port).map(({ port, access, name, expiresAt }) => ({ port, access, name, expiresAt }));
         const found =
           open(ports) ?? open((await ask<{ ports: Port[] }>("PUT", at(id, "/ports"), { json: { ports: [...kept, { port, access: "private", expiresAt: null }] } })).ports);
-        if (!found) throw fail(`Quiet Robot did not open port ${port}.`, "provider", id);
+        if (!found) throw fail(`Quiet Robot did not open port ${port} as a private one.`, "provider", id);
         // Quiet Robot's edge removes this header before the request reaches the VM.
         return { url: found.url, ...(found.token ? { headers: { "X-QR-Preview-Token": found.token } } : {}) };
       });
@@ -671,8 +721,7 @@ export function quietRobotNative(apiKey: () => string, { region, fetch: send = (
     async resume(id) {
       forget(id);
       let answered = false;
-      // A refusal says that it did not start. A lost answer, or an error in between, does not.
-      const started = (cause: unknown) => answered || !(cause instanceof Refusal) || (cause.status >= 500 && cause.code !== "capacity" && !passing.has(cause.code));
+      const started = (cause: unknown) => answered || !refusedOutright(cause);
       await call(id, () =>
         waking(id, started, async () => {
           const { memoryKept } = await ask<Sandbox>("POST", at(id, "/resume"), { timeoutMs: slowRequestMs });
