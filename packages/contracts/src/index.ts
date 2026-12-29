@@ -459,6 +459,8 @@ export interface VmSession {
   model: string | null;
   agent: SessionAgent | null;
   activity: SessionActivity;
+  /** Settled or archived in T3, with nothing running. The dashboard shows these only when asked. */
+  putAway: boolean;
   updatedAt: string | null;
   /** The pull request from the thread's branch, when it has one and VM Bridge has a GitHub token. */
   pullRequest: PullRequest | null;
@@ -983,6 +985,8 @@ export interface BridgeSettings {
   agentFeedback: AgentFeedbackMode;
   /** What agents on one VM may do on the others. Null where VM Bridge cannot link VMs, as on Cloudflare. */
   fleetAccess: FleetAccess | null;
+  /** Installs new releases by itself. Null where VM Bridge can't, as in a terminal, in Docker and on Cloudflare. */
+  autoUpdate: boolean | null;
 }
 
 /** A newer VM Bridge release. Only the release binary and a Worker check, so it is null when run from source. */
@@ -993,14 +997,23 @@ export interface BridgeUpdate {
    * `vmbridge update` in a terminal. "cloudflare": bring the release into the Worker's GitHub repository, which deploys it.
    */
   how: "dashboard" | "command" | "cloudflare";
-  /** The dashboard started installing it, and VM Bridge has not restarted yet. */
+  /** VM Bridge is installing it, and VM Bridge has not restarted yet. */
   installing: boolean;
-  /** Why the last install from the dashboard failed. */
+  /** Why the last install failed. */
   error: string | null;
 }
 
 export interface Overview {
-  bridge: { id: string; version: string; startedAt: number; update: BridgeUpdate | null };
+  bridge: {
+    id: string;
+    version: string;
+    startedAt: number;
+    update: BridgeUpdate | null;
+    /** The public address is a random one that a restart changes, so VM Bridge does not update by itself. */
+    temporaryAddress: boolean;
+    /** The menu bar app on the Mac VM Bridge runs on. Null where VM Bridge can't install it, as on Linux. */
+    menubar: { installed: boolean; installing: boolean; error: string | null } | null;
+  };
   setup: Setup;
   /** Added providers, in the order they were added. */
   providers: ProviderInfo[];
@@ -1443,7 +1456,7 @@ export interface AccessEvent {
 /** A browser signed in to the dashboard. */
 export interface SignedInBrowser {
   id: string;
-  /** Such as "Chrome on Mac". Null for one signed in before VM Bridge noted it. */
+  /** Such as "Chrome on Mac". Null for one signed in before VM Bridge noted it and not used since, or one that does not say. */
   name: string | null;
   address: string | null;
   signedInAt: number;

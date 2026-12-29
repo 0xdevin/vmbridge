@@ -26,7 +26,8 @@ import type { FileTrees, Worktree } from "./files.ts";
 import type { FleetLinks } from "./fleet-links.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
-import { KeptImages } from "./kept-images.ts";
+import { KeptAssets } from "./kept-assets.ts";
+import { replyFiles } from "./reply-files.ts";
 import { SmallerImages } from "./smaller-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { mcpServers } from "./mcp-gateway.ts";
@@ -215,6 +216,10 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly deletionRetries = new Map<string, ReturnType<typeof setTimeout>>();
   /** VMs to tell once more to turn off cleanup rules (see `turnCleanupOff`). */
   private readonly cleanupRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  /** One transfer at a time per VM. Large files must not block saving the rest of its transcripts. */
+  private readonly savingFiles = new Map<string, Promise<void>>();
+  private readonly pendingFileStamps = new Map<string, { backend: Backend; stamp: string }>();
+  private readonly stopFileSaves = new AbortController();
   private readonly projectionRefreshes = new Map<string, ReturnType<typeof setTimeout>>();
   /**
    * Per device and thread, the VM and the newest sequence VM Bridge passed the device from that VM while it was awake.
@@ -258,8 +263,8 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly previewProfiles = new PreviewProfiles(this);
   /** Each project's logo, kept for while its VMs sleep. */
   readonly icons: ProjectIcons;
-  /** Images threads show, kept for while their VMs sleep. */
-  readonly images: KeptImages;
+  /** Files threads show, kept for while their VMs sleep. */
+  readonly assets: KeptAssets;
   readonly smallerImages = new SmallerImages();
   readonly webhooks: Webhooks;
   readonly workflows: Workflows;
@@ -279,7 +284,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.setMaxListeners(0);
     this.attachments = new Attachments(store.db);
     this.icons = new ProjectIcons(store.db);
-    this.images = new KeptImages(store.db, this.smallerImages);
+    this.assets = new KeptAssets(store.db, this.smallerImages, store.encryption, this.stopFileSaves.signal);
     this.reported = new Map([...store.snapshots<Shell>("shell")].map(([vmId, shell]) => [vmId, this.owned(vmId, shell)]));
     for (const vmId of this.reported.keys()) this.overlay(vmId);
     this.configs = store.snapshots<ServerConfig>("config");
@@ -2250,13 +2255,134 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /**
-   * Saves a thread's projection, only from the VM holding the thread. `stamp` is its shell row when the projection was
-   * read: by default the row VM Bridge has now, which a later change to the thread moves on and saves again.
+   * Use the shell row that triggered the read. The pre-sleep check can see a completed run before the
+   * subscription reports it, and its files must be saved along with the transcript.
    */
-  cacheProjection(threadId: string, vmId: string, projection: unknown, stamp = this.stampOf(vmId, threadId)) {
+  cacheProjection(threadId: string, vmId: string, projection: unknown, row?: Row) {
     const value = projection as Projection | null;
     if (value?.thread?.id !== threadId || this.store.threadVm(threadId) !== vmId) return;
-    this.store.saveProjection(threadId, vmId, value.updatedAt ?? null, stamp, value);
+    // A device reading a transcript must not start transfers or delay sleep.
+    if (!row) {
+      this.store.saveProjection(threadId, vmId, value.updatedAt ?? null, null, value);
+      return;
+    }
+    const backend = this.fleet.backend(vmId);
+    const cwd = this.threadRoot(vmId, row) ?? this.threadRoot(vmId, value.thread) ?? undefined;
+    const projectId = str(row.projectId);
+    const completed = !isWorking(row) && !isWorking(value.thread) && (!value.thread.projectId || value.thread.projectId === projectId);
+    const files = completed ? replyFiles(value, threadId, cwd, str(row.latestRunId)) : [];
+    // Commit the real stamp only after the queue finishes. A restart loses the in-memory token and retries the save.
+    const stamp = threadStamp(row);
+    const pending = files.length ? crypto.randomUUID() : undefined;
+    if (!this.store.saveProjection(threadId, vmId, value.updatedAt ?? null, pending ?? stamp, value)) return;
+    if (!backend || !pending) return;
+    // Register links before starting transfers. A timeout or a failed URL must not strand the text viewer.
+    for (const file of files) {
+      const path = str(file.path);
+      if (!cwd || !path || file.disposition !== "attachment") continue;
+      const key = this.assets.previewKey({ cwd, relativePath: path }, projectId);
+      if (key) this.assets.linkPreview(vmId, key, threadId);
+    }
+    this.pendingFileStamps.set(pending, { backend, stamp });
+    const previous = this.savingFiles.get(vmId) ?? Promise.resolve();
+    const deadline = Date.now() + 60_000;
+    const saving = previous.then(async () => {
+      if (this.stopFileSaves.signal.aborted || this.fleet.backend(vmId) !== backend || Date.now() >= deadline) return;
+      // Automatic sleep can be due the moment the agent finishes. Don't reset the idle clock for a download.
+      const release = this.fleet.lease(vmId, { touch: false });
+      try {
+        let retry = false;
+        for (const resource of files) {
+          if (this.stopFileSaves.signal.aborted || Date.now() >= deadline || this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) return;
+          try {
+            await this.keepReplyFile(backend, vmId, threadId, cwd, projectId, resource);
+          } catch (error) {
+            // Continue with the other files. A transport failure can recover on the next save pass.
+            if (!(error instanceof T3Rejected)) retry = true;
+          }
+        }
+        if (!retry && !this.stopFileSaves.signal.aborted && this.fleet.backend(vmId) === backend) {
+          this.store.db.run("UPDATE projections SET stamp = ? WHERE thread_id = ? AND vm_id = ? AND stamp = ?", stamp, threadId, vmId, pending);
+        }
+      } finally {
+        release();
+      }
+    }).finally(() => {
+      this.pendingFileStamps.delete(pending);
+      if (this.savingFiles.get(vmId) === saving) this.savingFiles.delete(vmId);
+    });
+    this.savingFiles.set(vmId, saving);
+  }
+
+  private threadRoot(vmId: string, row: Row) {
+    const project = str(row.projectId);
+    return str(row.worktreePath) ?? (project ? this.workspaceRoot(vmId, project) : undefined);
+  }
+
+  hasSavedReply(threadId: string) {
+    const vmId = this.store.threadVm(threadId);
+    if (!vmId) return false;
+    const row = this.vmThreads(vmId).find((thread) => thread.id === threadId);
+    return this.assets.hasReply(threadId, vmId, str(row?.projectId), (row && this.threadRoot(vmId, row)) ?? undefined);
+  }
+
+  /** Match raw Markdown paths, client-visible project paths, and paths relative to the thread's worktree. */
+  assetResource(vmId: string, resource: Wire) {
+    if (resource._tag !== "media-file" && resource._tag !== "workspace-file") return resource;
+    const native = this.into(resource, vmId);
+    let path = str(native.path);
+    if (!path) return native;
+    const row = this.vmThreads(vmId).find((thread) => thread.id === resource.threadId);
+    const cwd = row && this.threadRoot(vmId, row);
+    if (cwd && !path.startsWith("/") && !path.startsWith("~")) path = `${cwd}/${path}`;
+    // A thread can move to another project without changing VMs or even moving its worktree.
+    return { ...native, path: path.replace(/(^|\/)\.\//g, "$1"), projectId: str(row?.projectId), workspaceRoot: cwd ?? undefined };
+  }
+
+  readPreview(vmId: string, input: Wire, native: Wire) {
+    const cwd = str(input.cwd);
+    if (!cwd) return;
+    const checkout = this.checkoutAt(cwd, vmId);
+    // Scratch and local projects may have no catalog entry.
+    const projectId = checkout?.project.id
+      ?? str(this.vmThreads(vmId).find((row) => row.worktreePath === native.cwd)?.projectId)
+      ?? this.shells.get(vmId)?.projects?.find((row) => row.workspaceRoot === native.cwd)?.id;
+    return this.assets.previewRequest(vmId, native, projectId, (threadId) => {
+      const row = this.vmThreads(vmId).find((thread) => thread.id === threadId);
+      return !!row && this.store.threadVm(threadId) === vmId && str(row.projectId) === projectId && this.threadRoot(vmId, row) === native.cwd;
+    });
+  }
+
+  private async keepReplyFile(backend: Backend, vmId: string, threadId: string, cwd: string | undefined, projectId: string | undefined, resource: Wire) {
+    const { signal } = this.stopFileSaves;
+    const attachment = str(resource.attachmentId);
+    const requestedDownload = resource.disposition === "attachment";
+    if (attachment && !this.attachmentThreads(attachment).includes(threadId)) return;
+    let answer: Wire;
+    try {
+      answer = await backend.call<Wire>("assets.createUrl", { resource }, 10_000, signal);
+    } catch (error) {
+      // T3 signs unrecognized formats only for download.
+      if (!(error instanceof T3Rejected) || resource._tag !== "media-file" || resource.disposition) throw error;
+      resource = { ...resource, disposition: "attachment" };
+      answer = await backend.call<Wire>("assets.createUrl", { resource }, 10_000, signal);
+    }
+    // T3 opens text files (including CSVs) through projects.readFile and downloads the bytes separately.
+    const path = str(resource.path);
+    if (cwd && path && resource.disposition === "attachment") {
+      const input = { cwd, relativePath: path.startsWith(cwd + "/") ? path.slice(cwd.length + 1) : path };
+      const key = this.assets.previewKey(input, projectId);
+      if (key) {
+        // T3 may have required a download for a file type the reply scanner did not recognize.
+        if (!requestedDownload) this.assets.linkPreview(vmId, key, threadId);
+        const value = await backend.call<Wire>("projects.readFile", { ...input, allowMissing: true }, 10_000, signal).catch(() => undefined);
+        if (signal.aborted) return;
+        this.assets.keepPreview(vmId, key, value);
+      }
+    }
+    if (this.fleet.backend(vmId) !== backend || this.store.threadVm(threadId) !== vmId) return;
+    const file = attachment ? resource : { ...resource, projectId, workspaceRoot: cwd };
+    await this.assets.keep(vmId, file, this.out(answer, vmId) as Wire, backend, threadId);
   }
 
   private rowOf(vmId: string, threadId: string): Row | undefined {
@@ -2273,9 +2399,8 @@ export class Hub extends EventEmitter<HubEvents> {
    * long thread without the rest while its VM sleeps.
    */
   private async saveThread(backend: Backend, vmId: string, row: Row, signal?: AbortSignal) {
-    const stamp = threadStamp(row);
     const { projection } = await backend.json<{ projection?: unknown }>(`/api/orchestration/threads/${encodeURIComponent(row.id)}`, { signal });
-    this.cacheProjection(row.id, vmId, projection, stamp);
+    this.cacheProjection(row.id, vmId, projection, row);
   }
 
   /**
@@ -2305,7 +2430,12 @@ export class Hub extends EventEmitter<HubEvents> {
   private async saveThreads(vmId: string, backend: Backend, shell: Shell, budgetMs: number) {
     const stamps = this.store.projectionStamps(vmId);
     const queue = threadsOf(shell)
-      .filter((row) => this.store.threadVm(row.id) === vmId && stamps.get(row.id) !== threadStamp(row))
+      .filter((row) => {
+        const saved = stamps.get(row.id);
+        const pending = saved ? this.pendingFileStamps.get(saved) : undefined;
+        const stamp = pending?.backend === backend ? pending.stamp : saved;
+        return this.store.threadVm(row.id) === vmId && stamp !== threadStamp(row);
+      })
       .sort((a, b) => Number(stamps.has(a.id)) - Number(stamps.has(b.id)));
     const deadline = Date.now() + budgetMs;
     const next = async (): Promise<void> => {
@@ -2314,7 +2444,9 @@ export class Hub extends EventEmitter<HubEvents> {
       await this.saveThread(backend, vmId, row, AbortSignal.timeout(Math.max(deadline - Date.now(), 1))).catch(() => {});
       return next();
     };
-    await Promise.race([Promise.all([next(), next(), next()]), sleep(budgetMs)]);
+    // Include transfers already running before this pass started.
+    const saved = Promise.all([next(), next(), next()]).then(() => this.savingFiles.get(vmId));
+    await Promise.race([saved, sleep(budgetMs)]);
   }
 
   /** Before a sleep the idle sweep did not decide on, such as one asked for on the dashboard: saves what changed. */
@@ -2570,16 +2702,21 @@ export class Hub extends EventEmitter<HubEvents> {
    * as nothing would put it to sleep later. Gives up after `timeoutMs`, so stopping cannot hang on a slow provider.
    */
   async sleepIdle(timeoutMs: number, now = Date.now()) {
+    // Give file transfers time to finish, reserving half the shutdown budget for provider sleep.
+    const stop = setTimeout(() => this.stopFileSaves.abort(), timeoutMs / 2);
     const sleeping = Promise.all(
       this.fleet.connected().map(async (vmId) => {
-        if (this.fleet.leased(vmId) || this.runDue(vmId, now)) return;
+        if (this.runDue(vmId, now) || (this.fleet.leased(vmId) && !this.savingFiles.has(vmId))) return;
         const shell = await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null);
         if (!shell || hasLiveWork(shell) || this.awaitsLinked(vmId, threadsOf(shell))) return;
+        // A save could have started while the shell was being read. Recheck other leases after it finishes.
+        await this.savingFiles.get(vmId);
+        if (this.fleet.leased(vmId)) return;
         this.traffic.record({ kind: "system", operation: "VM Bridge stopping, sleeping VM", vmId });
         await this.sleepVm(vmId, shell);
       }),
     ).catch(() => {});
-    await Promise.race([sleeping, sleep(timeoutMs)]);
+    await Promise.race([sleeping, sleep(timeoutMs)]).finally(() => clearTimeout(stop));
   }
 
   /**
@@ -2847,6 +2984,7 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   close() {
+    this.stopFileSaves.abort();
     this.emit("close");
     for (const timer of [...this.projectionRefreshes.values(), ...this.deletionRetries.values(), ...this.cleanupRetries.values()]) clearTimeout(timer);
   }

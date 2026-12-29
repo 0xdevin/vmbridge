@@ -941,15 +941,19 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     const save = () => {
       const saved = this.db.run(
         `INSERT INTO projections (thread_id, vm_id, updated_at, stamp, data) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT (thread_id) DO UPDATE SET vm_id = excluded.vm_id, updated_at = excluded.updated_at, stamp = excluded.stamp, data = excluded.data
+           ON CONFLICT (thread_id) DO UPDATE SET vm_id = excluded.vm_id, updated_at = excluded.updated_at, data = excluded.data,
+             -- A newer device snapshot invalidates search results without marking a VM's file save complete.
+             stamp = CASE WHEN excluded.stamp IS NULL AND projections.vm_id = excluded.vm_id AND projections.updated_at = excluded.updated_at
+                          THEN projections.stamp ELSE COALESCE(excluded.stamp, excluded.updated_at) END
            WHERE projections.vm_id != excluded.vm_id OR projections.updated_at IS NULL OR excluded.updated_at IS NULL
              OR excluded.updated_at >= projections.updated_at`,
         threadId, vmId, updatedAt, stamp, first,
       );
       if (saved) this.setLaterParts(threadId, rest);
+      return saved > 0;
     };
     // A copy: the VM has the thread, and its sleep is noted after this.
-    this.db.unsynced(() => this.db.transaction(save));
+    return this.db.unsynced(() => this.db.transaction(save));
   }
 
   clones<T>(): T[] {

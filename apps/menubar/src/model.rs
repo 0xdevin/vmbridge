@@ -69,6 +69,8 @@ pub enum CapyState {
 pub struct Bridge {
     pub version: String,
     pub update: Option<Update>,
+    /// A restart changes its public address, so it does not update by itself.
+    pub temporary_address: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -135,6 +137,8 @@ pub struct AgentProfile {
 pub struct Settings {
     pub machine_name: String,
     pub idle_minutes: u32,
+    /// VM Bridge installs new releases by itself. None where it can't.
+    pub auto_update: Option<bool>,
 }
 
 /// T3 keeps reaching VM Bridge but never connects.
@@ -267,6 +271,8 @@ pub struct T3Session {
     pub model: Option<String>,
     pub agent: Option<SessionAgent>,
     pub activity: Activity,
+    /// Settled or archived in T3, with nothing running. A VM Bridge from before it told says nothing, so all count as open.
+    pub put_away: bool,
     pub pull_request: Option<PullRequest>,
 }
 
@@ -332,6 +338,7 @@ pub struct Session<'a> {
     pub model: Option<&'a str>,
     pub app: App<'a>,
     pub activity: Activity,
+    pub put_away: bool,
     pub pull_request: Option<&'a PullRequest>,
 }
 
@@ -345,6 +352,7 @@ impl Vm {
             model: session.model.as_deref(),
             app: App::T3(session.agent.as_ref()),
             activity: session.activity,
+            put_away: session.put_away,
             pull_request: session.pull_request.as_ref(),
         });
         let opencode = self.open_code_sessions.iter().map(|session| Session {
@@ -355,9 +363,15 @@ impl Vm {
             model: session.model.as_deref(),
             app: App::OpenCode(session.provider.as_ref()),
             activity: session.activity,
+            put_away: false,
             pull_request: session.pull_request.as_ref(),
         });
         t3.chain(opencode)
+    }
+
+    /// The sessions still in use, which the dashboard counts on a VM's card.
+    pub fn open_sessions(&self) -> impl Iterator<Item = Session<'_>> {
+        self.all_sessions().filter(|session| !session.put_away)
     }
 }
 
@@ -489,11 +503,14 @@ pub struct Traffic {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Notice {
-    /// Notices with the same tag replace each other. A VM's use its id.
+    /// Notices with the same tag replace each other. A VM's use its id, and a new release's `UPDATE`.
     pub tag: String,
     pub title: String,
     pub body: String,
 }
+
+/// The tag of notices about a new release of VM Bridge.
+pub const UPDATE: &str = "update";
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -541,6 +558,8 @@ mod tests {
         let sample: serde_json::Value = serde_json::from_str(include_str!("../tests/sample.json")).unwrap();
         let overview: Overview = serde_json::from_value(sample["overview"].clone()).unwrap();
         assert_eq!(overview.vms.iter().map(|vm| vm.all_sessions().count()).collect::<Vec<_>>(), [2, 1, 1, 0]);
+        // Settled or archived sessions are not open. One that does not say is.
+        assert_eq!(overview.vms.iter().map(|vm| vm.open_sessions().count()).collect::<Vec<_>>(), [2, 1, 0, 0]);
         assert_eq!(overview.sandboxes().iter().map(|sandbox| sandbox.state).collect::<Vec<_>>(), [CapyState::Running, CapyState::Asleep]);
         // A container's CPU limit need not be whole.
         assert_eq!(overview.vm("vm2").unwrap().stats.as_ref().unwrap().cpu.unwrap().cores, 1.5);

@@ -189,17 +189,18 @@ async function run({ enabled, ...options }: ReturnType<typeof serverOptions>) {
   // Bridge would end with nothing to start it, so its dashboard shows `vmbridge update` instead.
   const inBackground = (await service.pid()) === process.pid;
   const asService = compiled && inBackground;
-  const [{ start }, { updateFromDashboard }, { previousVersion, saveStartError, startLimitMs, undoHere }] = await Promise.all([
+  const [{ start }, { updateFromDashboard }, { previousVersion, saveStartError, startLimitMs, undoHere }, { menubarInstall }] = await Promise.all([
     loadServer(),
     import("./update.ts"),
     import("./undo.ts"),
+    import("./menubar.ts"),
   ]);
   // An update's first start. The service's is watched by the update itself, and a terminal's undoes the update here.
   const previous = asService ? null : previousVersion();
   let server: Awaited<ReturnType<typeof start>>;
   try {
     await ensureKey({ ask: false });
-    server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}), ...(previous ? { startWithinMs: startLimitMs() } : {}) });
+    server = await start({ ...options, menubar: menubarInstall, ...(asService ? { installUpdate: updateFromDashboard } : {}), ...(previous ? { startWithinMs: startLimitMs() } : {}) });
   } catch (error) {
     if (inBackground) saveStartError(error);
     throw previous ? undoHere(previous, error) : error;
@@ -305,6 +306,7 @@ async function main() {
       host: { type: "string" },
       port: { type: "string" },
       check: { type: "boolean" },
+      update: { type: "string" },
       create: { type: "boolean" },
       from: { type: "string" },
       project: { type: "string" },
@@ -346,9 +348,12 @@ async function main() {
     case "stop":
       return stop();
     case "update":
+      // The background service downloads and installs in two steps (see updateFromDashboard).
+      if (subcommand === "download" && positionals[2]) return (await import("./update.ts")).downloadProgram(positionals[2]);
+      if (subcommand === "install" && positionals[2]) return (await import("./update.ts")).installProgram(positionals[2]);
       return (await import("./update.ts")).update({ check: values.check === true });
     case "menubar":
-      return (await import("./menubar.ts")).menubar();
+      return (await import("./menubar.ts")).menubar({ update: values.update });
     case "backup":
       return (await import("./backup.ts")).backup(subcommand);
     case "mcp":

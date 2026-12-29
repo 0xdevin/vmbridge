@@ -1276,6 +1276,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-notify",
+ "rune-objc",
  "serde",
  "serde_json",
  "ureq",

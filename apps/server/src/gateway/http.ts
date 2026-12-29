@@ -14,7 +14,7 @@ import { bridgeAuth, type Hub } from "./hub.ts";
 import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
-import { keptOwner } from "./kept-images.ts";
+import { keptOwner } from "./kept-assets.ts";
 import { launchedAgent, worktreesPath } from "./opencode-launch.ts";
 import { prepareRunRequest } from "./peer-runs.ts";
 import { portRequest } from "./ports.ts";
@@ -628,11 +628,7 @@ export class T3Gateway {
     return notFound();
   }
 
-  /**
-   * An asset, from the VM that signed its URL. A VM that is not awake is not woken for it, and the client shows the
-   * asset as missing. An upload VM Bridge still holds is served from here, as a download unless it is an image, and
-   * so are a project logo and a thread image it kept.
-   */
+  /** Asset links carry no device credentials. Only the authenticated URL request can start a VM. */
   private async asset(request: Request, owner: string, token: string, name: string) {
     if (owner === iconOwner) {
       const file = this.hub.icons.file(token);
@@ -640,7 +636,8 @@ export class T3Gateway {
       return new Response(request.method === "HEAD" ? null : file, { headers: keptIconHeaders(file.type) });
     }
     if (owner === keptOwner) {
-      const kept = this.hub.images.file(token);
+      const kept = this.hub.assets.file(token, request);
+      if (kept instanceof Response) return kept;
       return kept ? this.image(request, token, kept.body, kept.headers) : notFound();
     }
     if (owner === heldOwner) {
